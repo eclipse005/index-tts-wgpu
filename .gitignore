@@ -1,0 +1,10 @@
+/target/
+/output/
+*.npy
+.golden/
+checkpoints/
+checkpoints_2/
+checkpoints_25/
+HANDOFF.md
+docs/PLAN.md
+*.wav

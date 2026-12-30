@@ -1,0 +1,31 @@
+index-tts-wgpu
+Copyright 2026 The index-tts-wgpu Authors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party attributions
+=======================
+
+1. spoken-tn
+   The pure-Rust multilingual text normalization rules in `src/tn/common.rs`,
+   `src/tn/zh.rs`, `src/tn/en.rs`, `src/tn/es.rs`, `src/tn/fr.rs`,
+   `src/tn/pt.rs`, `src/tn/de.rs`, `src/tn/cs.rs`, and the conservative
+   `it`/`ru` rules in `src/tn/mod.rs` are ported and adapted from the
+   `spoken-tn` crate (pure-Rust multilingual spoken text normalizer).
+   License: Apache-2.0.
+
+2. pokka-core / MeCab
+   The MeCab 102 binary dictionary reader, character property table, and Viterbi
+   lattice logic in `src/tn/ja_seg.rs` are adapted from `pokka-core`
+   (`rust/pokka-core/src/openjtalk/mecab.rs`), used under the Apache License,
+   Version 2.0. MeCab's binary dictionary format and segmentation algorithm
+   originate from the MeCab project (Taku Kudo and contributors).
+
+3. symphonia
+   Multi-format pure-Rust audio decoding in `src/audio.rs` uses the `symphonia`
+   crate (WAV, FLAC, MP3, OGG/Vorbis, M4A/MP4/AAC/ALAC, AIFF, ADPCM, MKV/WebM).
+   License: MPL-2.0.
+
+4. Confucius4 license reference
+   `NOTICE-Confucius4-Apache2.0.txt` is retained unmodified from the prior
+   Apache-2.0 attribution wave; the full Apache-2.0 license text is also provided
+   in the root `LICENSE` file.
