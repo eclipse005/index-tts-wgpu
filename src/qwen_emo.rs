@@ -10,7 +10,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::nn::{Lin16Rm, Nn, ShardedLin16Rm, MAX_ATTN_KEYS};
+use crate::nn::{Lin16Rm, Nn, NnBuf, ShardedLin16Rm, MAX_ATTN_KEYS};
 use crate::weights::{SafeDtype, Weights};
 
 const SYSTEM_PROMPT: &str = "文本情感分类";
@@ -52,14 +52,14 @@ struct QwenCfg {
 }
 
 struct QwenLayer {
-    in_norm: wgpu::Buffer,
-    post_norm: wgpu::Buffer,
+    in_norm: NnBuf,
+    post_norm: NnBuf,
     q_proj: Lin16Rm,
     k_proj: Lin16Rm,
     v_proj: Lin16Rm,
     o_proj: Lin16Rm,
-    q_norm: wgpu::Buffer,
-    k_norm: wgpu::Buffer,
+    q_norm: NnBuf,
+    k_norm: NnBuf,
     gate_proj: Lin16Rm,
     up_proj: Lin16Rm,
     down_proj: Lin16Rm,
@@ -70,7 +70,7 @@ pub struct QwenEmotion {
     tokenizer: tokenizers::Tokenizer,
     embed_bf16: Vec<u16>,
     lm_head: ShardedLin16Rm,
-    norm: wgpu::Buffer,
+    norm: NnBuf,
     layers: Vec<QwenLayer>,
 }
 
@@ -106,7 +106,7 @@ fn load_sharded_head(nn: &Nn, w: &Weights, name: &str) -> Result<ShardedLin16Rm>
     }
 }
 
-fn load_norm(nn: &Nn, w: &Weights, name: &str) -> Result<wgpu::Buffer> {
+fn load_norm(nn: &Nn, w: &Weights, name: &str) -> Result<NnBuf> {
     let (_, data) = w.get_f32_vec(name)?;
     Ok(nn.upload(&data, name))
 }
@@ -222,10 +222,10 @@ impl QwenEmotion {
         let eps = self.cfg.rms_norm_eps;
         let theta = self.cfg.rope_theta;
 
-        let k_cache: Vec<wgpu::Buffer> = (0..self.layers.len())
+        let k_cache: Vec<NnBuf> = (0..self.layers.len())
             .map(|i| nn.alloc(max_len * kvd, &format!("qwen.k{i}")))
             .collect();
-        let v_cache: Vec<wgpu::Buffer> = (0..self.layers.len())
+        let v_cache: Vec<NnBuf> = (0..self.layers.len())
             .map(|i| nn.alloc(max_len * kvd, &format!("qwen.v{i}")))
             .collect();
 
@@ -315,7 +315,7 @@ impl QwenEmotion {
             }
             let pos = prefill_len + step;
             let row = self.embed_rows(&[next])?;
-            nn.queue.write_buffer(&dx_a, 0, bytemuck::cast_slice(&row));
+            nn.write_buf(&dx_a, 0, bytemuck::cast_slice(&row));
             let dc = &dx_a;
             let mut batch = nn.batch("qwen.decode_step");
             for (li, l) in self.layers.iter().enumerate() {

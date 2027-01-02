@@ -107,7 +107,25 @@ fn is_primary_backend(b: wgpu::Backend) -> bool {
     )
 }
 
+pub fn is_cpu_spec(spec: Option<&str>) -> bool {
+    spec.unwrap_or("").trim().eq_ignore_ascii_case("cpu")
+}
+
+pub fn is_auto_spec(spec: Option<&str>) -> bool {
+    matches!(
+        spec.unwrap_or("").trim().to_ascii_lowercase().as_str(),
+        "" | "auto" | "default"
+    )
+}
+
+fn force_no_gpu() -> bool {
+    std::env::var_os("INDEX_TTS_FORCE_NO_GPU").is_some_and(|v| v != "0" && !v.is_empty())
+}
+
 fn select_auto(adapters: &[wgpu::Adapter]) -> Option<usize> {
+    if force_no_gpu() {
+        return None;
+    }
     let prefs: &[fn(&wgpu::AdapterInfo) -> bool] = &[
         |i| is_primary_backend(i.backend) && i.device_type == wgpu::DeviceType::DiscreteGpu,
         |i| is_primary_backend(i.backend) && i.device_type == wgpu::DeviceType::IntegratedGpu,
@@ -144,18 +162,21 @@ pub struct DeviceState {
 ///
 /// Explicit `spec` forms:
 /// - `auto` / `default` / empty
-/// - `discrete`, `integrated`, `cpu`
+/// - `discrete`, `integrated`, `cpu` / `wgpu-cpu` / `software`
 /// - `<backend>` or `<backend>:<index>` (`vulkan`, `metal`, `dx12`, `gl`, `webgpu`)
 /// - `#<index>` or bare `<index>` (global enumeration index)
 /// - case-insensitive adapter-name substring
 pub fn open_device(spec: Option<&str>) -> Result<DeviceState> {
+    let text = spec.unwrap_or("").trim();
+    let lower = text.to_ascii_lowercase();
+    if is_auto_spec(spec) && force_no_gpu() {
+        bail!("no hardware GPU adapter available (INDEX_TTS_FORCE_NO_GPU=1)");
+    }
     let (instance, adapters) = enumerate_adapters();
     if adapters.is_empty() {
         bail!("no wgpu adapter available");
     }
     let listing = adapter_listing(&adapters);
-    let text = spec.unwrap_or("").trim();
-    let lower = text.to_ascii_lowercase();
     let index = match lower.as_str() {
         "" | "auto" | "default" => select_auto(&adapters).with_context(|| {
             format!(
@@ -171,7 +192,7 @@ pub fn open_device(spec: Option<&str>) -> Result<DeviceState> {
             .iter()
             .position(|a| a.get_info().device_type == wgpu::DeviceType::IntegratedGpu)
             .with_context(|| format!("no integrated GPU available; adapters:{listing}"))?,
-        "cpu" => adapters
+        "cpu" | "wgpu-cpu" | "wgpu:cpu" | "software" => adapters
             .iter()
             .position(|a| a.get_info().device_type == wgpu::DeviceType::Cpu)
             .with_context(|| format!("no software CPU adapter available; adapters:{listing}"))?,

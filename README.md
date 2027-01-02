@@ -1,6 +1,6 @@
 # IndexTTS-2.5 / 2.0 wgpu
 
-**IndexTTS-2.5 and IndexTTS-2.0 zero-shot multilingual TTS in Rust with wgpu — strictly lossless (no quantization), multi-format audio decoding, emotion control, and pure-Rust text normalization.**
+**IndexTTS-2.5 and IndexTTS-2.0 zero-shot multilingual TTS in Rust with wgpu + pure safe Rust CPU backend — strictly lossless (no quantization), multi-format audio decoding, emotion control, and pure-Rust text normalization.**
 
 [![GitHub stars](https://img.shields.io/github/stars/eclipse005/index-tts-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/index-tts-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/index-tts-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/index-tts-wgpu/network/members) [![License](https://img.shields.io/github/license/eclipse005/index-tts-wgpu?style=flat-square&color=16a34a)](LICENSE)
 
@@ -26,7 +26,8 @@ CUDA toolkit at runtime.
 
 * 🦀 Pure Rust — one binary, nothing else to install
 * 🎮 GPU acceleration through wgpu (Vulkan / Metal / GL / WebGPU), one code path for every vendor with zero device-ID branches
-* 💎 Strictly lossless — `f16-packed u32` weights with `f32` compute baseline and capability-gated `shader_f16` / `subgroup` kernels (no int8/W8/FP8 quantization)
+* 🧮 Native pure safe Rust CPU backend (`--device cpu`, automatic fallback on `--device auto` when no hardware GPU is available) — zero `unsafe`, zero arch-specific intrinsics, zero external BLAS crates, multi-core `rayon` tiled `4x8` GEMM/GEMV
+* 💎 Strictly lossless — `f16` weights (`f16-packed u32` on GPU, `NR=8` pre-packed / row-major `f16` on CPU) with `f32` compute baseline and capability-gated `shader_f16` / `subgroup` kernels (no int8/W8/FP8 quantization)
 * 🖥️ Windows / macOS / Linux
 * 🔁 Dual checkpoint support — auto-detects **IndexTTS-2.5** (`tiktoken`, `codec.pth`) and **IndexTTS-2.0** (pure-Rust SentencePiece Unigram `bpe.model`, MaskGCT `RepCodec`, 34-row speaker/speed conditioning, `gpt_layer`)
 * 🎭 Full emotion control — reference audio (`--emo-audio` + `--emo-alpha`), 8-dim vector (`--emo-vector`), random matrix sampling (`--use-random`), and text-driven `QwenEmotion` (`--use-emo-text`, `--emo-text`)
@@ -43,9 +44,13 @@ cd index-tts-wgpu
 cargo build --release        # target/release/index-tts
 ```
 
-Requires a recent stable Rust (edition 2021) and a GPU driver exposing Vulkan,
-Metal, or GL. Building does **not** need a CUDA toolkit, a Python environment,
-ONNX Runtime, OpenFST, SentencePiece C++, or the model weights.
+Requires a recent stable Rust (edition 2021). A GPU driver exposing Vulkan,
+Metal, or GL is optional — if no usable hardware GPU is available, `--device auto`
+falls back automatically to the pure-Rust CPU backend (or pass `--device cpu`
+directly). Building does **not** need a CUDA toolkit, a Python environment,
+ONNX Runtime, OpenFST, SentencePiece C++, or the model weights. (For extra CPU
+throughput on the local machine, you can optionally build with
+`RUSTFLAGS="-C target-cpu=native" cargo build --release`.)
 
 | Dependency | When |
 |---|---|
@@ -146,7 +151,7 @@ index-tts bench --model-dir ./checkpoints --spk-audio ./reference.wav --use-qwen
 | `-o, --out <wav>` | Output WAV path (22050 Hz, 16-bit PCM), default `output.wav` |
 | `--lang <code>` | Language code (106 IndexTTS codes; regional tags like `zh-CN`, `en-GB`, `pt-BR` mapped), default `ZH` |
 | `--model-dir <dir>` | Checkpoint directory (defaults to `INDEX_TTS_MODEL_DIR` / `./checkpoints` / `./checkpoints_25` / `./checkpoints_2`) |
-| `--device <sel>` | Adapter selector (`auto`, `discrete`, `integrated`, `cpu`, `vulkan:N`, `metal:N`, `gl:N`, `#N`, `N`, or substring) |
+| `--device <sel>` | Backend selector (`auto`, `discrete`, `integrated`, `cpu`, `wgpu-cpu`, `vulkan:N`, `metal:N`, `gl:N`, `#N`, `N`, or substring). `auto` falls back to the pure-Rust CPU backend when no usable hardware GPU is available |
 | `--emo-audio <path>` | Optional emotion reference audio |
 | `--emo-alpha <f>` | Emotion blend weight in `0.0..=1.0`, default `1.0` |
 | `--emo-vector <8 floats>` | Comma-separated 8-dim emotion vector (`happy,angry,sad,afraid,disgusted,melancholic,surprised,calm`) |
@@ -173,7 +178,7 @@ index-tts bench --model-dir ./checkpoints --spk-audio ./reference.wav --use-qwen
 | `--diffusion-steps <n>` | CFM Euler diffusion steps (`>= 1`), default `25` |
 | `--cfg-rate <f>` | CFM classifier-free guidance rate (`>= 0.0`), default `0.7` |
 | `--low-vram` | Enable automatic `>40`-char punctuation chunking |
-| `--resident` | Keep models resident on GPU (default is staged low-VRAM loading) |
+| `--resident` | Keep models resident in VRAM/RAM (default is staged low-memory loading) |
 | `--stream` | Run `infer_stream`, logging TTFB and chunk count before writing `--out` |
 | `--quick-streaming-tokens <n>` | Emit an early first chunk once this many GPT tokens are generated (requires `--stream`) |
 | `-q, --quiet` | Suppress non-error progress output on stderr |
@@ -236,15 +241,32 @@ DX12 is compiled out on purpose, matching the sibling
 default `dx12` backend pulls `windows = 0.62`, which conflicts with hosts using
 `gpu-allocator` on `windows = 0.61`.
 
+### Benchmarks
+
+Measured with the default portable `cargo build --release` binary (no
+`target-cpu=native`, `num_beams=3`, `seed=42`) on Windows (`Intel Core Ultra 7
+265K`, 20 threads; GPU: `NVIDIA P104-100`):
+
+| Backend / Model | Mode | `zh_greedy` | `zh_short` | `zh_warm` | `long_chunked` | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| GPU v2.5 (`P104-100`) | resident | RTF 1.665 | RTF 0.691 | RTF 0.680 | RTF 0.589 | 4,193 MiB |
+| CPU v2.5 (pure Rust) | resident | RTF 4.111 (42.2 tok/s) | RTF 4.088 | RTF 3.737 | RTF 3.571 | 4,475 MiB |
+| CPU v2.5 + `QwenEmotion` | resident | — | RTF 5.177 (4.11s) | — | — | 5,942 MiB |
+| CPU v2.5 + `QwenEmotion` | staged | — | RTF 5.959 (4.11s) | — | — | 4,260 MiB |
+| CPU v2.0 (pure Rust) | resident | RTF 4.953 (34.0 tok/s) | RTF 5.621 | RTF 8.736* | RTF 5.385 | 4,923 MiB |
+
+<sub>*Single-run hybrid P/E-core scheduling jitter on the 20-core host.</sub>
+
 ### Project Status
 
 Both IndexTTS-2.5 and IndexTTS-2.0 pass stage-by-stage golden parity tests
-against the official Python implementation (`nn_parity` 12/12, `gpt_parity`
-incl. deterministic `beam=3` 40/40, `s2mel_parity`, `stage_parity`,
-`text_parity`, and `v2_parity` incl. 12/12 SPM, 121/121 `s_ref`, 174/174 greedy
-codes `first_diff=None`, `bigvgan_wav rel_l2=2.876e-5`).
+against the official Python implementation on **both GPU and pure-Rust CPU**
+(`nn_parity` 15/15 dual-backend, `gpt_parity` incl. deterministic `beam=3` 40/40
+`first_diff=None`, `s2mel_parity`, `stage_parity`, `text_parity`, and
+`v2_parity` incl. 12/12 SPM, 121/121 `s_ref`, 174/174 greedy codes
+`first_diff=None`, `bigvgan_wav rel_l2=2.876e-5` GPU / `3.565e-5` CPU).
 
-* **GPU required** for end-to-end synthesis (`cpu_ops` and `{w2v,spk,bigvgan}/reference.rs` are reference modules for parity testing only).
+* **Dual backend (GPU + pure-Rust CPU)**: `--device cpu` skips `wgpu` entirely; `--device auto` automatically falls back to the pure-Rust CPU backend when no usable hardware GPU is available.
 * **TN language scope**: although the tokenizer maps all 106 Whisper language codes, pure-Rust TN rules currently cover `zh`/`zh/en`/`en/zh`/`zhen`/`yue`, `en`, `es`, `fr`, `pt`, `de`, `cs`, `ar`, `ja`, plus conservative `it`/`ru` rules; other codes pass through unchanged.
 * **CLI `--stream`** emits TTFB and chunk logs via `infer_stream`, then buffers PCM in memory before writing `--out` (library callers receive chunks immediately).
 * **`--seed`** is reproducible within this crate, but uses a different RNG than PyTorch.

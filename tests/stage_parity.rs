@@ -3,7 +3,7 @@
 use anyhow::Result;
 use index_tts_wgpu::audio;
 use index_tts_wgpu::bigvgan_gpu::BigVganGpu;
-use index_tts_wgpu::config::{Paths, AudioCfg};
+use index_tts_wgpu::config::{AudioCfg, Paths};
 use index_tts_wgpu::golden;
 use index_tts_wgpu::spk_gpu::SpkGpu;
 use index_tts_wgpu::w2v_gpu::W2vGpu;
@@ -27,11 +27,20 @@ fn report(name: &str, got: &[f32], want: &golden::Npy, max_abs: f32, max_l2: f32
     assert!(l2 <= max_l2, "{name}: rel_l2 {l2} > {max_l2}");
 }
 
+fn test_device() -> Option<String> {
+    std::env::var("INDEX_TTS_TEST_DEVICE").ok()
+}
+
+fn is_cpu_test() -> bool {
+    test_device().as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("cpu"))
+}
+
 #[test]
 fn prompt_and_vocoder_stages_match_golden() -> Result<()> {
     let paths = Paths::discover(None)?;
     let wav16 = load("wav_16k").data;
     let wav22 = load("wav_22k").data;
+    let use_cpu = is_cpu_test();
 
     // W2V feature extractor (SeamlessM4T)
     let (feats, mask, rows) = audio::w2v_bert_features_with_mask(&wav16);
@@ -45,8 +54,13 @@ fn prompt_and_vocoder_stages_match_golden() -> Result<()> {
     }
 
     // W2V-BERT semantic encoder (17 layers + stats normalization)
-    let w2v = W2vGpu::load(&paths.w2v_weights, &paths.w2v_stats, None)?;
-    let emb = w2v.forward_with_mask(&feats, rows, &mask)?;
+    let emb = if use_cpu {
+        let w2v = index_tts_wgpu::w2v::W2vCpu::load(&paths.w2v_weights, &paths.w2v_stats)?;
+        w2v.forward_with_mask(&feats, rows, &mask)?
+    } else {
+        let w2v = W2vGpu::load(&paths.w2v_weights, &paths.w2v_stats, test_device().as_deref())?;
+        w2v.forward_with_mask(&feats, rows, &mask)?
+    };
     report("w2v_emb", &emb, &load("w2v_emb"), 5e-2, 2e-3);
 
     // CAMPPlus style
@@ -54,8 +68,13 @@ fn prompt_and_vocoder_stages_match_golden() -> Result<()> {
     let want_fbank = load("fbank");
     let frames = want_fbank.shape[0];
     report("fbank", &fbank, &want_fbank, 2e-2, 2e-3);
-    let spk = SpkGpu::load(&paths.campplus, None)?;
-    let style = spk.forward(&fbank, frames)?;
+    let style = if use_cpu {
+        let spk = index_tts_wgpu::spk::CAMPPlus::load(&paths.campplus)?;
+        spk.forward(&fbank, frames)?
+    } else {
+        let spk = SpkGpu::load(&paths.campplus, test_device().as_deref())?;
+        spk.forward(&fbank, frames)?
+    };
     report("style", &style, &load("style"), 2e-2, 2e-3);
 
     // Reference mel
@@ -68,10 +87,15 @@ fn prompt_and_vocoder_stages_match_golden() -> Result<()> {
     report("ref_mel", &mel, &want_mel, 2e-3, 2e-3);
 
     // BigVGAN
-    let bv = BigVganGpu::load(&paths.bigvgan_weights, paths.bigvgan_cfg()?, None)?;
     let vc = load("s2mel_vc_target");
     let vc_frames = vc.shape[2];
-    let wav = bv.forward(&vc.data, vc_frames)?;
+    let wav = if use_cpu {
+        let bv = index_tts_wgpu::bigvgan::BigVgan::load(&paths.bigvgan_weights, paths.bigvgan_cfg()?)?;
+        bv.forward(&vc.data, vc_frames)?
+    } else {
+        let bv = BigVganGpu::load(&paths.bigvgan_weights, paths.bigvgan_cfg()?, test_device().as_deref())?;
+        bv.forward(&vc.data, vc_frames)?
+    };
     report("bigvgan_wav", &wav, &load("bigvgan_wav"), 2e-3, 2e-3);
     Ok(())
 }
@@ -79,7 +103,7 @@ fn prompt_and_vocoder_stages_match_golden() -> Result<()> {
 #[test]
 fn codec_decode_matches_golden() -> Result<()> {
     let paths = Paths::discover(None)?;
-    let nn = index_tts_wgpu::nn::Nn::open(None)?;
+    let nn = index_tts_wgpu::nn::Nn::open(test_device().as_deref())?;
     let codec = index_tts_wgpu::codec::Codec::load(&nn, &paths.codec)?;
     let codes = load("gpt_greedy_codes").data;
     let stop = codes.iter().position(|&c| c as u32 == 8193).unwrap();

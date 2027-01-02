@@ -102,7 +102,8 @@ fn index_tts_v2_stages_match_golden() -> Result<()> {
     }
     println!("spm_cases: {}/{} exact match!", cases.len(), cases.len());
 
-    let nn = Nn::open(None)?;
+    let dev = std::env::var("INDEX_TTS_TEST_DEVICE").ok();
+    let nn = Nn::open(dev.as_deref())?;
     let codec = CodecV2::load(&nn, &paths.codec)?;
     let s2mel = S2Mel::load(&nn, &paths.s2mel)?;
     let gpt = GptModel::load(&nn, &paths.gpt)?;
@@ -199,9 +200,14 @@ fn index_tts_v2_stages_match_golden() -> Result<()> {
     let vc_cm = tm_to_cm(&mel_tm[ref_frames * 80..], target_len, 80);
     report("s2mel_vc_target", &vc_cm, &load("s2mel_vc_target").data, 2e-2);
 
-    let bv = BigVganGpu::load_on(&nn.device_state(), &paths.bigvgan_weights, paths.bigvgan_cfg()?)?;
     let want_vc = load("s2mel_vc_target").data;
-    let wav = bv.forward(&want_vc, target_len)?;
+    let wav = if nn.is_cpu() {
+        let bv = index_tts_wgpu::bigvgan::BigVgan::load(&paths.bigvgan_weights, paths.bigvgan_cfg()?)?;
+        bv.forward(&want_vc, target_len)?
+    } else {
+        let bv = BigVganGpu::load_on(&nn.device_state(), &paths.bigvgan_weights, paths.bigvgan_cfg()?)?;
+        bv.forward(&want_vc, target_len)?
+    };
     report("bigvgan_wav", &wav, &load("bigvgan_wav").data, 5e-3);
 
     Ok(())

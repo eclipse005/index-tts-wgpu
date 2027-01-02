@@ -1,6 +1,6 @@
 # IndexTTS-2.5 / 2.0 wgpu
 
-**用 Rust + wgpu 原生运行 IndexTTS-2.5 与 IndexTTS-2.0 零样本多语种语音合成 —— 严格无损（不做量化）、多格式音频解码、情绪控制与纯 Rust 文本正则。**
+**用 Rust + wgpu 与纯安全 Rust CPU 后端原生运行 IndexTTS-2.5 与 IndexTTS-2.0 零样本多语种语音合成 —— 严格无损（不做量化）、多格式音频解码、情绪控制与纯 Rust 文本正则。**
 
 [![GitHub stars](https://img.shields.io/github/stars/eclipse005/index-tts-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/index-tts-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/index-tts-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/index-tts-wgpu/network/members) [![License](https://img.shields.io/github/license/eclipse005/index-tts-wgpu?style=flat-square&color=16a34a)](LICENSE)
 
@@ -24,7 +24,8 @@ SentencePiece/OpenFST，也不需要 CUDA toolkit。
 
 * 🦀 纯 Rust —— 一个二进制，不用装别的东西
 * 🎮 通过 wgpu 使用 GPU（Vulkan / Metal / GL / WebGPU），各家显卡同一条代码路径，无硬件/厂商 ID 分支
-* 💎 严格无损 —— `f16-packed u32` 权重 + `f32` 计算基线，按能力运行时门控 `shader_f16` / `subgroup` kernel（不做 int8/W8/FP8 量化）
+* 🧮 原生纯安全 Rust CPU 后端（`--device cpu`，且 `--device auto` 在无可用硬件 GPU 时自动回退）—— 零 `unsafe`、零架构专属内联指令、零外部 BLAS 依赖，基于 `rayon` 多核分块 `4x8` GEMM/GEMV
+* 💎 严格无损 —— `f16` 权重（GPU 为 `f16-packed u32`，CPU 为 `NR=8` 预打包 / 行主序 `f16`）+ `f32` 计算基线，按能力运行时门控 `shader_f16` / `subgroup` kernel（不做 int8/W8/FP8 量化）
 * 🖥️ Windows / macOS / Linux
 * 🔁 双版本权重自动识别 —— 同时支持 **IndexTTS-2.5**（`tiktoken`、`codec.pth`）与 **IndexTTS-2.0**（纯 Rust SentencePiece Unigram `bpe.model`、MaskGCT `RepCodec`、34 行说话人/语速条件与 `gpt_layer`）
 * 🎭 完整情绪控制 —— 参考音频（`--emo-audio` + `--emo-alpha`）、8 维向量（`--emo-vector`）、随机矩阵采样（`--use-random`）及 `QwenEmotion` 文本推断情绪（`--use-emo-text`、`--emo-text`）
@@ -41,9 +42,11 @@ cd index-tts-wgpu
 cargo build --release        # target/release/index-tts
 ```
 
-需要较新的 stable Rust（edition 2021）以及支持 Vulkan、Metal 或 GL 的显卡驱动。
-编译**不需要** CUDA toolkit、Python 环境、ONNX Runtime、OpenFST、SentencePiece
-C++ 或模型权重。
+需要较新的 stable Rust（edition 2021）。GPU 驱动（Vulkan / Metal / GL）为可选项 ——
+无可用硬件 GPU 时，`--device auto` 会自动回退到纯 Rust CPU 后端（也可直接传
+`--device cpu`）。编译**不需要** CUDA toolkit、Python 环境、ONNX Runtime、
+OpenFST、SentencePiece C++ 或模型权重。（本机追求更高 CPU 吞吐时，可选用
+`RUSTFLAGS="-C target-cpu=native" cargo build --release`。）
 
 | 依赖 | 什么时候需要 |
 |---|---|
@@ -141,7 +144,7 @@ index-tts bench --model-dir ./checkpoints --spk-audio ./reference.wav --use-qwen
 | `-o, --out <wav>` | 输出 WAV 路径（22050 Hz, 16-bit PCM），默认 `output.wav` |
 | `--lang <code>` | 语言代码（106 个 IndexTTS 代码；支持 `zh-CN`、`en-GB`、`pt-BR` 等区域标签），默认 `ZH` |
 | `--model-dir <dir>` | 权重目录（默认读 `INDEX_TTS_MODEL_DIR` / `./checkpoints` / `./checkpoints_25` / `./checkpoints_2`） |
-| `--device <sel>` | 适配器选择器（`auto`、`discrete`、`integrated`、`cpu`、`vulkan:N`、`metal:N`、`gl:N`、`#N`、`N` 或名称子串） |
+| `--device <sel>` | 后端选择器（`auto`、`discrete`、`integrated`、`cpu`、`wgpu-cpu`、`vulkan:N`、`metal:N`、`gl:N`、`#N`、`N` 或名称子串）。`auto` 在无可用硬件 GPU 时自动回退到纯 Rust CPU 后端 |
 | `--emo-audio <path>` | 可选情绪参考音频 |
 | `--emo-alpha <f>` | 情绪混合权重，范围 `0.0..=1.0`，默认 `1.0` |
 | `--emo-vector <8 floats>` | 逗号分隔的 8 维情绪向量（`happy,angry,sad,afraid,disgusted,melancholic,surprised,calm`） |
@@ -168,7 +171,7 @@ index-tts bench --model-dir ./checkpoints --spk-audio ./reference.wav --use-qwen
 | `--diffusion-steps <n>` | CFM Euler 扩散步数（`>= 1`），默认 `25` |
 | `--cfg-rate <f>` | CFM classifier-free guidance 系数（`>= 0.0`），默认 `0.7` |
 | `--low-vram` | 启用 `>40` 字符按标点自动切分 |
-| `--resident` | GPU 常驻模式（默认按阶段加载以降低峰值显存） |
+| `--resident` | 常驻显存/内存模式（默认按阶段加载以降低峰值占用） |
 | `--stream` | 启用 `infer_stream`，打印 TTFB 与分块日志后写出 `--out` |
 | `--quick-streaming-tokens <n>` | 首个 GPT 块提前输出阈值（需配合 `--stream`） |
 | `-q, --quiet` | 抑制 stderr 上的非错误进度输出 |
@@ -228,14 +231,31 @@ Rust 二进制能跑在 NVIDIA、AMD、Intel、Apple 以及软件适配器上。
 `wgpu 30` 默认的 `dx12` 后端会拉 `windows = 0.62`，在锁 `windows = 0.61` 的宿主里与
 `gpu-allocator` 冲突。
 
+### 性能参考
+
+以下数据均使用默认可移植的 `cargo build --release`（未开 `target-cpu=native`，
+`num_beams=3`，`seed=42`）在 Windows（`Intel Core Ultra 7 265K`，20 线程；
+GPU：`NVIDIA P104-100`）上实测：
+
+| 后端 / 模型 | 模式 | `zh_greedy` | `zh_short` | `zh_warm` | `long_chunked` | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| GPU v2.5 (`P104-100`) | 常驻 | RTF 1.665 | RTF 0.691 | RTF 0.680 | RTF 0.589 | 4,193 MiB |
+| CPU v2.5（纯 Rust） | 常驻 | RTF 4.111 (42.2 tok/s) | RTF 4.088 | RTF 3.737 | RTF 3.571 | 4,475 MiB |
+| CPU v2.5 + `QwenEmotion` | 常驻 | — | RTF 5.177 (4.11s) | — | — | 5,942 MiB |
+| CPU v2.5 + `QwenEmotion` | 分阶段 | — | RTF 5.959 (4.11s) | — | — | 4,260 MiB |
+| CPU v2.0（纯 Rust） | 常驻 | RTF 4.953 (34.0 tok/s) | RTF 5.621 | RTF 8.736* | RTF 5.385 | 4,923 MiB |
+
+<sub>*单次运行受 20 核大小核调度抖动影响。</sub>
+
 ### 项目状态
 
-IndexTTS-2.5 与 IndexTTS-2.0 均已通过与官方 Python 实现的分阶段黄金对齐测试
-（`nn_parity` 12/12、`gpt_parity` 含确定性 `beam=3` 40/40、`s2mel_parity`、
-`stage_parity`、`text_parity`，以及 `v2_parity`：12/12 SPM、121/121 `s_ref`、
-174/174 greedy `first_diff=None`、`bigvgan_wav rel_l2=2.876e-5`）。
+IndexTTS-2.5 与 IndexTTS-2.0 均已在 **GPU 与纯 Rust CPU 双后端**通过与官方
+Python 实现的分阶段黄金对齐测试（`nn_parity` 15/15 双后端、`gpt_parity` 含确定性
+`beam=3` 40/40 `first_diff=None`、`s2mel_parity`、`stage_parity`、
+`text_parity`，以及 `v2_parity`：12/12 SPM、121/121 `s_ref`、174/174 greedy
+`first_diff=None`、`bigvgan_wav rel_l2=2.876e-5` GPU / `3.565e-5` CPU）。
 
-* **端到端合成需要 GPU**（`cpu_ops` 与 `{w2v,spk,bigvgan}/reference.rs` 仅用于参考对齐测试）。
+* **GPU + 纯 Rust CPU 双后端**：`--device cpu` 完全不初始化 `wgpu`；`--device auto` 在无可用硬件 GPU 时自动回退到纯 Rust CPU 后端。
 * **TN 语言范围**：tokenizer 映射全部 106 个 Whisper 语言代码，但纯 Rust TN 规则目前覆盖 `zh`/`zh/en`/`en/zh`/`zhen`/`yue`、`en`、`es`、`fr`、`pt`、`de`、`cs`、`ar`、`ja` 及 `it`/`ru` 保守规则，其余代码原样透传。
 * **CLI `--stream`** 通过 `infer_stream` 打印 TTFB 与分块信息，但写 `--out` 前会在内存汇总 PCM（作为库调用时回调会立即收到每个音频块）。
 * **`--seed`** 在本 crate 内可复现，但与 PyTorch RNG 不同。

@@ -273,3 +273,209 @@ impl W2vBert {
         Ok(hidden)
     }
 }
+
+impl W2vCpu {
+    fn linear(l: &CpuLinF16, x: &[f32], rows: usize) -> Vec<f32> {
+        let mut y = vec![0.0f32; rows * l.rows];
+        crate::cpu_kernels::linear_f16(
+            x,
+            &l.w_f16,
+            &l.b,
+            rows,
+            l.rows,
+            l.cols,
+            l.rows,
+            &mut y,
+            crate::cpu_kernels::Epilogue::Store,
+        );
+        y
+    }
+
+    fn layer_norm(n: &CpuNorm, x: &[f32], rows: usize, dim: usize) -> Vec<f32> {
+        let mut y = vec![0.0f32; x.len()];
+        cpu_ops::layer_norm(x, Some(&n.w), Some(&n.b), &mut y, rows, dim, LN_EPS);
+        y
+    }
+
+    fn zero_masked_rows(x: &mut [f32], rows: usize, mask: &[u32]) {
+        for r in 0..rows {
+            if mask[r] == 0 {
+                x[r * W2V_HIDDEN..(r + 1) * W2V_HIDDEN].fill(0.0);
+            }
+        }
+    }
+
+    fn feed_forward(ff: &CpuFeedForward, x: &[f32], rows: usize) -> Vec<f32> {
+        let mut h = Self::linear(&ff.inter, x, rows);
+        cpu_ops::silu_inplace(&mut h);
+        Self::linear(&ff.out, &h, rows)
+    }
+
+    fn attention(attn: &CpuAttention, x: &[f32], rows: usize, mask: &[u32]) -> Vec<f32> {
+        use rayon::prelude::*;
+        let q = Self::linear(&attn.q, x, rows);
+        let k = Self::linear(&attn.k, x, rows);
+        let v = Self::linear(&attn.v, x, rows);
+        let positions = (W2V_LEFT + W2V_RIGHT + 1) as usize;
+        let scale = 1.0 / (W2V_HEAD_DIM as f32).sqrt();
+        let mut y = vec![0.0f32; rows * W2V_HIDDEN];
+        y.par_chunks_mut(W2V_HEAD_DIM)
+            .enumerate()
+            .for_each(|(idx, dst)| {
+                let head = idx % W2V_HEADS;
+                let i = idx / W2V_HEADS;
+                let offset = head * W2V_HEAD_DIM;
+                let q_row = &q[i * W2V_HIDDEN + offset..i * W2V_HIDDEN + offset + W2V_HEAD_DIM];
+                let mut scores = vec![f32::NEG_INFINITY; rows];
+                let mut mx = f32::NEG_INFINITY;
+                for (j, score) in scores.iter_mut().enumerate() {
+                    if mask[j] == 0 {
+                        continue;
+                    }
+                    let k_row = &k[j * W2V_HIDDEN + offset..j * W2V_HIDDEN + offset + W2V_HEAD_DIM];
+                    let bucket =
+                        (W2V_LEFT + (j as i64 - i as i64).clamp(-W2V_LEFT, W2V_RIGHT)) as usize;
+                    debug_assert!(bucket < positions);
+                    let e = &attn.dist[bucket * W2V_HEAD_DIM..(bucket + 1) * W2V_HEAD_DIM];
+                    let mut s = 0.0f32;
+                    for d in 0..W2V_HEAD_DIM {
+                        s += q_row[d] * (k_row[d] + e[d]);
+                    }
+                    s *= scale;
+                    *score = s;
+                    if s > mx {
+                        mx = s;
+                    }
+                }
+                if !mx.is_finite() {
+                    dst.fill(0.0);
+                    return;
+                }
+                let mut sum = 0.0f32;
+                for score in &mut scores {
+                    if *score == f32::NEG_INFINITY {
+                        *score = 0.0;
+                    } else {
+                        let ex = (*score - mx).exp();
+                        *score = ex;
+                        sum += ex;
+                    }
+                }
+                let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
+                dst.fill(0.0);
+                for (j, &w) in scores.iter().enumerate() {
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let weight = w * inv;
+                    let v_row = &v[j * W2V_HIDDEN + offset..j * W2V_HIDDEN + offset + W2V_HEAD_DIM];
+                    for d in 0..W2V_HEAD_DIM {
+                        dst[d] += weight * v_row[d];
+                    }
+                }
+            });
+        Self::linear(&attn.out, &y, rows)
+    }
+
+    /// Time-major convolution module (eliminates all 4 full-tensor transposes).
+    fn conv_module(conv: &CpuConvModule, x: &[f32], rows: usize, mask: &[u32]) -> Vec<f32> {
+        use rayon::prelude::*;
+        let mut normed = Self::layer_norm(&conv.ln, x, rows, W2V_HIDDEN);
+        Self::zero_masked_rows(&mut normed, rows, mask);
+
+        let glu_in = Self::linear(&conv.pw1, &normed, rows); // [rows, 2H]
+        let mut gated = vec![0.0f32; rows * W2V_HIDDEN];
+        gated
+            .par_chunks_mut(W2V_HIDDEN)
+            .enumerate()
+            .for_each(|(r, dst)| {
+                let src = &glu_in[r * 2 * W2V_HIDDEN..(r + 1) * 2 * W2V_HIDDEN];
+                for c in 0..W2V_HIDDEN {
+                    dst[c] = src[c] * crate::cpu_kernels::sigmoid_scalar(src[W2V_HIDDEN + c]);
+                }
+            });
+
+        // Causal depthwise conv1d, left pad 30, kernel 31, directly in [rows, H].
+        let mut dw_out = vec![0.0f32; rows * W2V_HIDDEN];
+        dw_out
+            .par_chunks_mut(W2V_HIDDEN)
+            .enumerate()
+            .for_each(|(t, dst)| {
+                dst.fill(0.0);
+                for tap in 0..W2V_DEPTHWISE_KERNEL {
+                    let pos = t as isize + tap as isize - (W2V_DEPTHWISE_KERNEL as isize - 1);
+                    if pos >= 0 && (pos as usize) < rows {
+                        let srow = &gated[pos as usize * W2V_HIDDEN..(pos as usize + 1) * W2V_HIDDEN];
+                        for c in 0..W2V_HIDDEN {
+                            dst[c] += conv.depthwise[c * W2V_DEPTHWISE_KERNEL + tap] * srow[c];
+                        }
+                    }
+                }
+            });
+
+        let mut dw_normed = Self::layer_norm(&conv.dw_ln, &dw_out, rows, W2V_HIDDEN);
+        cpu_ops::silu_inplace(&mut dw_normed);
+        Self::linear(&conv.pw2, &dw_normed, rows)
+    }
+
+    pub fn forward(&self, features: &[f32], rows: usize) -> Result<Vec<f32>> {
+        let mask = vec![1u32; rows];
+        self.forward_with_mask(features, rows, &mask)
+    }
+
+    pub fn forward_with_mask(&self, features: &[f32], rows: usize, mask: &[u32]) -> Result<Vec<f32>> {
+        if rows == 0 {
+            bail!("w2v-cpu: rows must be >= 1");
+        }
+        if features.len() != rows * 160 {
+            bail!("w2v-cpu: {} values for {rows} x 160", features.len());
+        }
+        if !features.iter().all(|v| v.is_finite()) {
+            bail!("w2v-cpu: input features contain non-finite values");
+        }
+        if mask.len() != rows {
+            bail!("w2v-cpu: mask has {} entries, expected {rows}", mask.len());
+        }
+        if let Some((i, &v)) = mask.iter().enumerate().find(|(_, &v)| v > 1) {
+            bail!("w2v-cpu: mask[{i}]={v} is not 0 or 1");
+        }
+
+        let normed = Self::layer_norm(&self.proj_ln, features, rows, 160);
+        let mut hidden = Self::linear(&self.proj, &normed, rows);
+        Self::zero_masked_rows(&mut hidden, rows, mask);
+
+        for layer in &self.layers {
+            let n1 = Self::layer_norm(&layer.ffn1_ln, &hidden, rows, W2V_HIDDEN);
+            let ff1 = Self::feed_forward(&layer.ffn1, &n1, rows);
+            for (h, &f) in hidden.iter_mut().zip(&ff1) {
+                *h += 0.5 * f;
+            }
+
+            let na = Self::layer_norm(&layer.attn_ln, &hidden, rows, W2V_HIDDEN);
+            let att = Self::attention(&layer.attn, &na, rows, mask);
+            for (h, &a) in hidden.iter_mut().zip(&att) {
+                *h += a;
+            }
+
+            let conv = Self::conv_module(&layer.conv, &hidden, rows, mask);
+            for (h, &c) in hidden.iter_mut().zip(&conv) {
+                *h += c;
+            }
+
+            let n2 = Self::layer_norm(&layer.ffn2_ln, &hidden, rows, W2V_HIDDEN);
+            let ff2 = Self::feed_forward(&layer.ffn2, &n2, rows);
+            for (h, &f) in hidden.iter_mut().zip(&ff2) {
+                *h += 0.5 * f;
+            }
+            hidden = Self::layer_norm(&layer.final_ln, &hidden, rows, W2V_HIDDEN);
+        }
+
+        for r in 0..rows {
+            let row = &mut hidden[r * W2V_HIDDEN..(r + 1) * W2V_HIDDEN];
+            for d in 0..W2V_HIDDEN {
+                row[d] = (row[d] - self.mean[d]) * self.inv_std[d];
+            }
+        }
+        Ok(hidden)
+    }
+}

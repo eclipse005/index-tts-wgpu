@@ -25,7 +25,8 @@ fn ch_to_tm(n: &golden::Npy, c: usize, t: usize) -> Vec<f32> {
 #[test]
 fn s2mel_stages_match_golden() -> Result<(), anyhow::Error> {
     let paths = Paths::discover(None)?;
-    let nn = Nn::open(None)?;
+    let dev = std::env::var("INDEX_TTS_TEST_DEVICE").ok();
+    let nn = Nn::open(dev.as_deref())?;
     let s2m = S2Mel::load(&nn, &paths.s2mel)?;
     // prompt_condition
     let emb = load("w2v_emb"); // [1,121,1024] time-major

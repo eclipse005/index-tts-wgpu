@@ -43,19 +43,156 @@ impl TransposedConv {
 }
 
 impl Activation1d {
+    /// Fused per-channel `upsample2 -> snake_beta -> downsample2` in one
+    /// L2-resident buffer per channel (avoids 3 DRAM passes over `[C, 2T]`).
     fn forward(&self, x: &[f32], channels: usize, t_in: usize, logscale: bool) -> Vec<f32> {
-        let mut up = vec![0.0f32; channels * 2 * t_in];
-        cpu_ops::upsample2(x, &self.up_filter, &mut up, channels, t_in);
-        cpu_ops::snake_beta(
-            &mut up,
-            &self.alpha,
-            self.beta.as_deref(),
-            channels,
-            2 * t_in,
-            logscale,
-        );
+        use rayon::prelude::*;
+        const UP_KS: usize = 12;
+        const STRIDE: usize = 2;
+        const UP_PAD: usize = 5;
+        const CROP: usize = 15;
+        const DN_PAD_LEFT: usize = 5;
+        const DN_PAD_RIGHT: usize = 6;
+        let t_up_pad = t_in + 2 * UP_PAD;
+        let t_up_raw = (t_up_pad - 1) * STRIDE + UP_KS;
+        let t_up = 2 * t_in;
+        let t_dn_pad = t_up + DN_PAD_LEFT + DN_PAD_RIGHT;
+
+        let mut up_f = [0.0f32; UP_KS];
+        for k in 0..UP_KS {
+            up_f[k] = self.up_filter[k] * STRIDE as f32;
+        }
+        let mut dn_f = [0.0f32; UP_KS];
+        dn_f.copy_from_slice(&self.down_filter[..UP_KS]);
+
         let mut down = vec![0.0f32; channels * t_in];
-        cpu_ops::downsample2(&up, &self.down_filter, &mut down, channels, 2 * t_in);
+        down.par_chunks_mut(t_in)
+            .enumerate()
+            .for_each(|(c, out)| {
+                let src = &x[c * t_in..(c + 1) * t_in];
+                let a = if logscale { self.alpha[c].exp() } else { self.alpha[c] };
+                let b = match self.beta.as_deref() {
+                    Some(beta) => {
+                        let v = if logscale { beta[c].exp() } else { beta[c] };
+                        v + 1e-9
+                    }
+                    None => a + 1e-9,
+                };
+                let inv_b = 1.0 / b;
+
+                let mut up = vec![0.0f32; t_up];
+                if t_in >= 32 {
+                    let up_mid_end = t_up_pad - CROP;
+                    for ti in 0..CROP {
+                        let value = if ti < UP_PAD { src[0] } else { src[ti - UP_PAD] };
+                        let base = ti * STRIDE;
+                        for kk in 0..UP_KS {
+                            let dst = base + kk;
+                            if dst >= CROP && dst < t_up_raw - CROP {
+                                up[dst - CROP] += value * up_f[kk];
+                            }
+                        }
+                    }
+                    for ti in CROP..up_mid_end {
+                        let value = src[ti - UP_PAD];
+                        let out_base = ti * STRIDE - CROP;
+                        let dst = &mut up[out_base..out_base + UP_KS];
+                        for kk in 0..UP_KS {
+                            dst[kk] += value * up_f[kk];
+                        }
+                    }
+                    for ti in up_mid_end..t_up_pad {
+                        let value = if ti < UP_PAD + t_in { src[ti - UP_PAD] } else { src[t_in - 1] };
+                        let base = ti * STRIDE;
+                        for kk in 0..UP_KS {
+                            let dst = base + kk;
+                            if dst >= CROP && dst < t_up_raw - CROP {
+                                up[dst - CROP] += value * up_f[kk];
+                            }
+                        }
+                    }
+                } else {
+                    for ti in 0..t_up_pad {
+                        let value = if ti < UP_PAD {
+                            src[0]
+                        } else if ti < UP_PAD + t_in {
+                            src[ti - UP_PAD]
+                        } else {
+                            src[t_in - 1]
+                        };
+                        if value == 0.0 {
+                            continue;
+                        }
+                        let base = ti * STRIDE;
+                        for kk in 0..UP_KS {
+                            let dst = base + kk;
+                            if dst >= CROP && dst < t_up_raw - CROP {
+                                up[dst - CROP] += value * up_f[kk];
+                            }
+                        }
+                    }
+                }
+                for v in &mut up {
+                    let s = (*v * a).sin();
+                    *v += s * s * inv_b;
+                }
+                let first = up[0];
+                let last = up[t_up - 1];
+                if t_in >= 32 {
+                    for t in 0..3 {
+                        let base = t * STRIDE;
+                        let mut acc = 0.0f32;
+                        for kk in 0..UP_KS {
+                            let p = base + kk;
+                            let sample = if p < DN_PAD_LEFT { first } else { up[p - DN_PAD_LEFT] };
+                            acc += sample * dn_f[kk];
+                        }
+                        out[t] = acc;
+                    }
+                    for t in 3..(t_in - 4) {
+                        let s_base = t * STRIDE - DN_PAD_LEFT;
+                        let seg = &up[s_base..s_base + UP_KS];
+                        let mut acc = 0.0f32;
+                        for kk in 0..UP_KS {
+                            acc += seg[kk] * dn_f[kk];
+                        }
+                        out[t] = acc;
+                    }
+                    for t in (t_in - 4)..t_in {
+                        let base = t * STRIDE;
+                        let mut acc = 0.0f32;
+                        for kk in 0..UP_KS {
+                            let p = base + kk;
+                            let sample = if p < DN_PAD_LEFT + t_up {
+                                up[p - DN_PAD_LEFT]
+                            } else {
+                                let _ = t_dn_pad;
+                                last
+                            };
+                            acc += sample * dn_f[kk];
+                        }
+                        out[t] = acc;
+                    }
+                } else {
+                    for (t, slot) in out.iter_mut().enumerate() {
+                        let base = t * STRIDE;
+                        let mut acc = 0.0f32;
+                        for kk in 0..UP_KS {
+                            let p = base + kk;
+                            let sample = if p < DN_PAD_LEFT {
+                                first
+                            } else if p < DN_PAD_LEFT + t_up {
+                                up[p - DN_PAD_LEFT]
+                            } else {
+                                let _ = t_dn_pad;
+                                last
+                            };
+                            acc += sample * dn_f[kk];
+                        }
+                        *slot = acc;
+                    }
+                }
+            });
         down
     }
 }

@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::nn::{f16_to_f32, f32_to_f16, Lin16, Lin16Rm, Nn, ShardedLin16K, MAX_ATTN_KEYS};
+use crate::nn::{f16_to_f32, f32_to_f16, Lin16, Lin16Rm, Nn, NnBuf, ShardedLin16K, MAX_ATTN_KEYS};
 use crate::weights::{View, Weights};
 
 pub const DIM: usize = 1280;
@@ -23,34 +23,34 @@ const PERC_DIM: usize = 1024;
 const LN_EPS: f32 = 1e-5;
 
 struct ConformerLayer {
-    norm_mha_w: wgpu::Buffer,
-    norm_mha_b: wgpu::Buffer,
+    norm_mha_w: NnBuf,
+    norm_mha_b: NnBuf,
     linear_q: Lin16,
     linear_k: Lin16,
     linear_v: Lin16,
     linear_out: Lin16,
     linear_pos: Lin16,
-    pos_bias_u_wb: wgpu::Buffer,
-    pos_bias_v_wb: wgpu::Buffer,
-    norm_conv_w: wgpu::Buffer,
-    norm_conv_b: wgpu::Buffer,
+    pos_bias_u_wb: NnBuf,
+    pos_bias_v_wb: NnBuf,
+    norm_conv_w: NnBuf,
+    norm_conv_b: NnBuf,
     pw1: Lin16,
     dw_w: Vec<f32>,
     dw_b: Vec<f32>,
-    conv_norm_w: wgpu::Buffer,
-    conv_norm_b: wgpu::Buffer,
+    conv_norm_w: NnBuf,
+    conv_norm_b: NnBuf,
     pw2: Lin16,
-    norm_ff_w: wgpu::Buffer,
-    norm_ff_b: wgpu::Buffer,
+    norm_ff_w: NnBuf,
+    norm_ff_b: NnBuf,
     ff_w1: Lin16,
     ff_w2: Lin16,
-    norm_final_w: wgpu::Buffer,
-    norm_final_b: wgpu::Buffer,
+    norm_final_w: NnBuf,
+    norm_final_b: NnBuf,
 }
 
 struct ConformerEncoder {
     conv_w: Lin16,
-    conv_b: wgpu::Buffer,
+    conv_b: NnBuf,
     out: ShardedLin16K,
     pos_pe: Vec<f32>,
     pos_pe_max: usize,
@@ -58,8 +58,8 @@ struct ConformerEncoder {
     hd: usize,
     ff_dim: usize,
     layers: Vec<ConformerLayer>,
-    after_norm_w: wgpu::Buffer,
-    after_norm_b: wgpu::Buffer,
+    after_norm_w: NnBuf,
+    after_norm_b: NnBuf,
 }
 
 struct PerceiverLayer {
@@ -72,10 +72,10 @@ struct PerceiverLayer {
 }
 
 struct PerceiverResampler {
-    latents: wgpu::Buffer,
+    latents: NnBuf,
     proj_context: Lin16,
     layers: Vec<PerceiverLayer>,
-    norm_gamma: wgpu::Buffer,
+    norm_gamma: NnBuf,
     num_latents: usize,
     dim: usize,
     heads: usize,
@@ -86,12 +86,12 @@ struct PerceiverResampler {
 }
 
 struct GptBlock {
-    ln1_w: wgpu::Buffer,
-    ln1_b: wgpu::Buffer,
+    ln1_w: NnBuf,
+    ln1_b: NnBuf,
     c_attn: Lin16Rm,
     c_proj: Lin16Rm,
-    ln2_w: wgpu::Buffer,
-    ln2_b: wgpu::Buffer,
+    ln2_w: NnBuf,
+    ln2_b: NnBuf,
     c_fc: Lin16Rm,
     c_proj_mlp: Lin16Rm,
 }
@@ -107,10 +107,10 @@ pub struct GptModel {
     emovec_layer: Lin16,
     emo_layer: Lin16,
     blocks: Vec<GptBlock>,
-    ln_f_w: wgpu::Buffer,
-    ln_f_b: wgpu::Buffer,
-    final_norm_w: wgpu::Buffer,
-    final_norm_b: wgpu::Buffer,
+    ln_f_w: NnBuf,
+    ln_f_b: NnBuf,
+    final_norm_w: NnBuf,
+    final_norm_b: NnBuf,
     mel_head: Lin16Rm,
     text_emb: Vec<u16>,
     text_emb_rows: usize,
@@ -177,8 +177,8 @@ impl Default for GptSampling {
 }
 
 struct KvCache {
-    k: Vec<wgpu::Buffer>,
-    v: Vec<wgpu::Buffer>,
+    k: Vec<NnBuf>,
+    v: Vec<NnBuf>,
     #[allow(dead_code)]
     max_len: usize,
 }
@@ -199,9 +199,9 @@ impl KvCache {
 /// Eliminates prefill duplication, halves KV VRAM/bandwidth, and avoids all GPU
 /// reorder copies during beam search.
 struct BeamKvCache {
-    k: Vec<wgpu::Buffer>,
-    v: Vec<wgpu::Buffer>,
-    ancestry: wgpu::Buffer,
+    k: Vec<NnBuf>,
+    v: Vec<NnBuf>,
+    ancestry: NnBuf,
     prefix_len: usize,
     max_new: usize,
     beams: usize,
@@ -278,7 +278,7 @@ fn load_lin_view(
     nn.lin16(&wv, bv.as_ref(), false)
 }
 
-fn load_ln(nn: &Nn, w: &Weights, prefix: &str) -> Result<(wgpu::Buffer, wgpu::Buffer)> {
+fn load_ln(nn: &Nn, w: &Weights, prefix: &str) -> Result<(NnBuf, NnBuf)> {
     let wv = w.require(&format!("{prefix}.weight"))?;
     let bv = w.require(&format!("{prefix}.bias"))?;
     Ok((
@@ -287,7 +287,7 @@ fn load_ln(nn: &Nn, w: &Weights, prefix: &str) -> Result<(wgpu::Buffer, wgpu::Bu
     ))
 }
 
-fn upload_bias_wb(nn: &Nn, bias: &[f32], label: &str) -> wgpu::Buffer {
+fn upload_bias_wb(nn: &Nn, bias: &[f32], label: &str) -> NnBuf {
     let mut wb = Vec::with_capacity(bias.len() * 2);
     wb.extend(std::iter::repeat_n(1.0f32, bias.len()));
     wb.extend_from_slice(bias);
@@ -1445,7 +1445,7 @@ impl GptModel {
         for d in 0..DIM {
             emb[d] = f16_to_f32(me[d]) + f16_to_f32(mp[d]);
         }
-        nn.queue.write_buffer(&scratch.x_a, 0, bytemuck::cast_slice(&emb));
+        nn.write_buf(&scratch.x_a, 0, bytemuck::cast_slice(&emb));
 
         let cur = &scratch.x_a;
         let mut batch = nn.batch("gpt.decode_step");
@@ -1589,7 +1589,7 @@ impl GptModel {
                 dst[d] = f16_to_f32(me[d]) + f16_to_f32(mp[d]);
             }
         }
-        nn.queue.write_buffer(&scratch.x_a, 0, bytemuck::cast_slice(&emb));
+        nn.write_buf(&scratch.x_a, 0, bytemuck::cast_slice(&emb));
 
         let n = beams * DIM;
         let cur = &scratch.x_a;
@@ -1721,7 +1721,7 @@ impl GptModel {
         }
 
         // Only allocate reorder scratch for beams > 8 fallback path.
-        let (reorder_k, reorder_v): (Vec<wgpu::Buffer>, Vec<wgpu::Buffer>) = if !use_ancestry && beams > 1 {
+        let (reorder_k, reorder_v): (Vec<NnBuf>, Vec<NnBuf>) = if !use_ancestry && beams > 1 {
             (
                 (0..beams).map(|i| nn.alloc(max_len * DIM, &format!("gpt.rk{i}"))).collect(),
                 (0..beams).map(|i| nn.alloc(max_len * DIM, &format!("gpt.rv{i}"))).collect(),
@@ -1919,7 +1919,7 @@ impl GptModel {
                     }
                     ancestry[b][step] = b as u32;
                     let byte_off = (b * max_new * std::mem::size_of::<u32>()) as u64;
-                    nn.queue.write_buffer(
+                    nn.write_buf(
                         &bc.ancestry,
                         byte_off,
                         bytemuck::cast_slice(&ancestry[b][..step + 1]),
@@ -1984,18 +1984,18 @@ impl GptModel {
 }
 
 struct DecodeScratch {
-    x_a: wgpu::Buffer,
-    h: wgpu::Buffer,
-    qkv: wgpu::Buffer,
-    q: wgpu::Buffer,
-    k: wgpu::Buffer,
-    v: wgpu::Buffer,
-    attn: wgpu::Buffer,
-    fc: wgpu::Buffer,
-    act: wgpu::Buffer,
-    ln_f: wgpu::Buffer,
-    fn_out: wgpu::Buffer,
-    logits: wgpu::Buffer,
+    x_a: NnBuf,
+    h: NnBuf,
+    qkv: NnBuf,
+    q: NnBuf,
+    k: NnBuf,
+    v: NnBuf,
+    attn: NnBuf,
+    fc: NnBuf,
+    act: NnBuf,
+    ln_f: NnBuf,
+    fn_out: NnBuf,
+    logits: NnBuf,
 }
 
 fn apply_repetition_penalty(scores: &mut [f32], seen: &HashSet<u32>, penalty: f32) {

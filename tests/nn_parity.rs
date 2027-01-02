@@ -20,87 +20,226 @@ fn shaders_validate() {
     nn::validate_all().unwrap();
 }
 
+fn open_backends() -> Vec<(&'static str, Nn)> {
+    vec![
+        ("cpu", Nn::open(Some("cpu")).unwrap()),
+        ("gpu", Nn::open(None).unwrap()),
+    ]
+}
+
+#[test]
+fn auto_fallback_and_explicit_gpu_error() {
+    assert!(Nn::open(Some("cpu")).unwrap().is_cpu());
+    assert!(Nn::open(Some("vulkan:99")).is_err());
+
+    std::env::set_var("INDEX_TTS_FORCE_NO_GPU", "1");
+    let a = Nn::open(Some("auto"));
+    let b = Nn::open(None);
+    std::env::remove_var("INDEX_TTS_FORCE_NO_GPU");
+    assert!(a.unwrap().is_cpu(), "auto should fall back to CPU when no GPU is available");
+    assert!(b.unwrap().is_cpu(), "default None should fall back to CPU when no GPU is available");
+}
+
 #[test]
 fn linear_gemm_and_gemv() {
-    let nn = Nn::open(None).unwrap();
-    let (k, n, m) = (32usize, 20usize, 5usize);
-    let w = randn(n * k, 1);
-    let b = randn(n, 2);
-    let x = randn(m * k, 3);
-    let lin = nn.lin16(&View { shape: vec![n, k], data: &w }, Some(&View { shape: vec![n], data: &b }), false).unwrap();
-    // CPU reference
-    let mut want = vec![0.0f32; m * n];
-    for r in 0..m {
-        for c in 0..n {
-            let mut acc = b[c];
-            for kk in 0..k {
-                acc += x[r * k + kk] * w[c * k + kk];
+    for (tag, nn) in open_backends() {
+        let (k, n, m) = (32usize, 20usize, 5usize);
+        let w = randn(n * k, 1);
+        let b = randn(n, 2);
+        let x = randn(m * k, 3);
+        let lin = nn.lin16(&View { shape: vec![n, k], data: &w }, Some(&View { shape: vec![n], data: &b }), false).unwrap();
+        // CPU reference
+        let mut want = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = b[c];
+                for kk in 0..k {
+                    acc += x[r * k + kk] * w[c * k + kk];
+                }
+                want[r * n + c] = acc;
             }
-            want[r * n + c] = acc;
         }
+        // GEMM (m=5)
+        let xb = nn.upload(&x, "x");
+        let yb = nn.alloc(m * lin.npad, "y");
+        {
+            let mut batch = nn.batch("gemm");
+            nn.linear(&mut batch, &xb, m, &lin, &yb, false);
+            batch.finish();
+        }
+        let got = nn.download(&yb, m * lin.npad).unwrap();
+        let mut got_unpad = vec![0.0f32; m * n];
+        for r in 0..m {
+            got_unpad[r * n..(r + 1) * n].copy_from_slice(&got[r * lin.npad..r * lin.npad + n]);
+        }
+        let d = max_diff(&got_unpad, &want);
+        println!("[{tag}] gemm max diff {d}");
+        assert!(d < 3e-3, "[{tag}] gemm diff {d}");
+        // GEMV (m=1)
+        let xb1 = nn.upload(&x[..k], "x1");
+        let yb1 = nn.alloc(lin.npad, "y1");
+        {
+            let mut batch = nn.batch("gemv");
+            nn.linear(&mut batch, &xb1, 1, &lin, &yb1, false);
+            batch.finish();
+        }
+        let got1 = nn.download(&yb1, lin.npad).unwrap();
+        let d1 = max_diff(&got1[..n], &want[..n]);
+        println!("[{tag}] gemv max diff {d1}");
+        assert!(d1 < 3e-3, "[{tag}] gemv diff {d1}");
+        // GEMV-M4 (m=3)
+        let xb3 = nn.upload(&x[..3 * k], "x3");
+        let yb3 = nn.alloc(3 * lin.npad, "y3");
+        {
+            let mut batch = nn.batch("gemv3");
+            nn.linear(&mut batch, &xb3, 3, &lin, &yb3, false);
+            batch.finish();
+        }
+        let got3 = nn.download(&yb3, 3 * lin.npad).unwrap();
+        let mut got3_unpad = vec![0.0f32; 3 * n];
+        for r in 0..3 {
+            got3_unpad[r * n..(r + 1) * n].copy_from_slice(&got3[r * lin.npad..r * lin.npad + n]);
+        }
+        let d3 = max_diff(&got3_unpad, &want[..3 * n]);
+        println!("[{tag}] gemv_m4 (m=3) max diff {d3}");
+        assert!(d3 < 3e-3, "[{tag}] gemv3 diff {d3}");
+        // Residual GEMV (m=1, residual=true) must accumulate, not overwrite!
+        let init = randn(lin.npad, 99);
+        let ybr = nn.upload(&init, "yr");
+        {
+            let mut batch = nn.batch("gemv_res");
+            nn.linear(&mut batch, &xb1, 1, &lin, &ybr, true);
+            batch.finish();
+        }
+        let gotr = nn.download(&ybr, lin.npad).unwrap();
+        let wantr: Vec<f32> = (0..n).map(|c| init[c] + want[c]).collect();
+        let dr = max_diff(&gotr[..n], &wantr);
+        println!("[{tag}] gemv residual (m=1) max diff {dr}");
+        assert!(dr < 3e-3, "[{tag}] gemv residual diff {dr}");
     }
-    // GEMM (m=5)
-    let xb = nn.upload(&x, "x");
-    let yb = nn.alloc(m * lin.npad, "y");
-    {
-        let mut batch = nn.batch("gemm");
-        nn.linear(&mut batch, &xb, m, &lin, &yb, false);
+}
+
+#[test]
+fn cpu_large_gemm_and_silu_mul_match_reference() {
+    let nn = Nn::open(Some("cpu")).unwrap();
+    // Test m=40 (row-parallel), m=25 (col-parallel), and k=300 (> KC=256 multi-panel)
+    // plus fused linear_silu_mul verifying silu applies to `gate`, NOT `x @ w + b`!
+    for &(m, n, k) in &[(40usize, 130usize, 300usize), (25, 160, 280), (7, 36, 40)] {
+        let w = randn(n * k, 17 + m as u32);
+        let b = randn(n, 29 + n as u32);
+        let x = randn(m * k, 37 + k as u32);
+        let lin = nn
+            .lin16(&View { shape: vec![n, k], data: &w }, Some(&View { shape: vec![n], data: &b }), false)
+            .unwrap();
+        let gate = randn(m * lin.npad, 53 + m as u32);
+        let xb = nn.upload(&x, "x");
+        let gb = nn.upload(&gate, "g");
+        let y_lin = nn.alloc(m * lin.npad, "yl");
+        let y_sm = nn.alloc(m * lin.npad, "ysm");
+        let mut batch = nn.batch("cpu_lg");
+        nn.linear(&mut batch, &xb, m, &lin, &y_lin, false);
+        nn.linear_silu_mul(&mut batch, &xb, m, &lin, &gb, &y_sm);
         batch.finish();
+        let gl = nn.download(&y_lin, m * lin.npad).unwrap();
+        let gsm = nn.download(&y_sm, m * lin.npad).unwrap();
+        let mut worst_l = 0.0f32;
+        let mut worst_s = 0.0f32;
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = b[c] as f64;
+                for kk in 0..k {
+                    acc += x[r * k + kk] as f64 * nn::f16_to_f32(nn::f32_to_f16(w[c * k + kk])) as f64;
+                }
+                let want = acc as f32;
+                let idx = r * lin.npad + c;
+                worst_l = worst_l.max((gl[idx] - want).abs());
+                let g = gate[idx];
+                let want_sm = (g / (1.0 + (-g).exp())) * want;
+                worst_s = worst_s.max((gsm[idx] - want_sm).abs());
+            }
+            for c in n..lin.npad {
+                assert_eq!(gl[r * lin.npad + c], 0.0);
+                assert_eq!(gsm[r * lin.npad + c], 0.0);
+            }
+        }
+        assert!(worst_l < 1e-4, "cpu linear m={m} n={n} k={k} worst={worst_l}");
+        assert!(worst_s < 1e-4, "cpu silu_mul m={m} n={n} k={k} worst={worst_s}");
     }
-    let got = nn.download(&yb, m * lin.npad).unwrap();
-    let mut got_unpad = vec![0.0f32; m * n];
-    for r in 0..m {
-        got_unpad[r * n..(r + 1) * n].copy_from_slice(&got[r * lin.npad..r * lin.npad + n]);
-    }
-    let d = max_diff(&got_unpad, &want);
-    println!("gemm max diff {d}");
-    assert!(d < 3e-3, "gemm diff {d}");
-    // GEMV (m=1)
-    let xb1 = nn.upload(&x[..k], "x1");
-    let yb1 = nn.alloc(lin.npad, "y1");
-    {
-        let mut batch = nn.batch("gemv");
-        nn.linear(&mut batch, &xb1, 1, &lin, &yb1, false);
-        batch.finish();
-    }
-    let got1 = nn.download(&yb1, lin.npad).unwrap();
-    let d1 = max_diff(&got1[..n], &want[..n]);
-    println!("gemv max diff {d1}");
-    assert!(d1 < 3e-3, "gemv diff {d1}");
-    // GEMV-M4 (m=3)
-    let xb3 = nn.upload(&x[..3 * k], "x3");
-    let yb3 = nn.alloc(3 * lin.npad, "y3");
-    {
-        let mut batch = nn.batch("gemv3");
-        nn.linear(&mut batch, &xb3, 3, &lin, &yb3, false);
-        batch.finish();
-    }
-    let got3 = nn.download(&yb3, 3 * lin.npad).unwrap();
-    let mut got3_unpad = vec![0.0f32; 3 * n];
-    for r in 0..3 {
-        got3_unpad[r * n..(r + 1) * n].copy_from_slice(&got3[r * lin.npad..r * lin.npad + n]);
-    }
-    let d3 = max_diff(&got3_unpad, &want[..3 * n]);
-    println!("gemv_m4 (m=3) max diff {d3}");
-    assert!(d3 < 3e-3, "gemv3 diff {d3}");
-    // Residual GEMV (m=1, residual=true) must accumulate, not overwrite!
-    let init = randn(lin.npad, 99);
-    let ybr = nn.upload(&init, "yr");
-    {
-        let mut batch = nn.batch("gemv_res");
-        nn.linear(&mut batch, &xb1, 1, &lin, &ybr, true);
-        batch.finish();
-    }
-    let gotr = nn.download(&ybr, lin.npad).unwrap();
-    let wantr: Vec<f32> = (0..n).map(|c| init[c] + want[c]).collect();
-    let dr = max_diff(&gotr[..n], &wantr);
-    println!("gemv residual (m=1) max diff {dr}");
-    assert!(dr < 3e-3, "gemv residual diff {dr}");
+}
+
+#[test]
+fn cpu_conv_and_attention_edge_cases() {
+    let nn = Nn::open(Some("cpu")).unwrap();
+    // Empty causal attention range (q_row=0, key_start=1) must produce 0.0, not NaN.
+    let (tq, heads, hd) = (4usize, 2usize, 8usize);
+    let q = randn(tq * heads * hd, 701);
+    let k = randn(tq * heads * hd, 702);
+    let v = randn(tq * heads * hd, 703);
+    let qb = nn.upload(&q, "q");
+    let kb = nn.upload(&k, "k");
+    let vb = nn.upload(&v, "v");
+    let ob = nn.alloc(tq * heads * hd, "o");
+    let mut batch = nn.batch("empty_key");
+    nn.attn_masked(&mut batch, &qb, &kb, &vb, tq, tq, heads, heads, hd, true, 1, &ob).unwrap();
+    batch.finish();
+    let got = nn.download(&ob, tq * heads * hd).unwrap();
+    assert!(got[..heads * hd].iter().all(|&x| x == 0.0), "row 0 must be 0.0");
+    assert!(got.iter().all(|x| x.is_finite()), "no NaN allowed");
+
+    // In-place aliasing check: copy within same buffer & axpy(a, b, a)
+    let a = nn.upload(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], "alias_a");
+    let b = nn.upload(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0], "alias_b");
+    let mut batch = nn.batch("alias");
+    nn.copy(&mut batch, &a, 0, &a, 2, 4);
+    nn.axpy(&mut batch, &a, &b, 0.5, 6, &a);
+    nn.axpy(&mut batch, &a, &a, 1.0, 6, &a);
+    batch.finish();
+    let out = nn.download(&a, 6).unwrap();
+    assert_eq!(out, vec![12.0, 24.0, 32.0, 44.0, 56.0, 68.0]);
+
+    // Compare CPU ops vs GPU on conv1d_k5_reflect, attn_qkv_dit_suffix, and kv_attn_beam.
+    let gpu = Nn::open(None).unwrap();
+    let (cin, cout, ks, t, bs) = (16usize, 12usize, 5usize, 9usize, 2usize);
+    let w = randn(cout * cin * ks, 711);
+    let bias = randn(cout, 712);
+    let x = randn(bs * t * cin, 713);
+    let cc = nn.conv16(&w, Some(&bias), cout, cin, ks).unwrap();
+    let cg = gpu.conv16(&w, Some(&bias), cout, cin, ks).unwrap();
+    let xc = nn.upload(&x, "xc");
+    let xg = gpu.upload(&x, "xg");
+    let yc = nn.alloc(bs * t * cc.cout_pad, "yc");
+    let yg = gpu.alloc(bs * t * cg.cout_pad, "yg");
+    let mut bc = nn.batch("cc");
+    nn.conv1d_k5_reflect(&mut bc, &xc, t, bs, &cc, &yc, false);
+    bc.finish();
+    let mut bg = gpu.batch("cg");
+    gpu.conv1d_k5_reflect(&mut bg, &xg, t, bs, &cg, &yg, false);
+    bg.finish();
+    let d_conv = max_diff(&nn.download(&yc, bs * t * cc.cout_pad).unwrap(), &gpu.download(&yg, bs * t * cg.cout_pad).unwrap());
+    assert!(d_conv < 1e-4, "cpu vs gpu conv1d_k5_reflect diff {d_conv}");
+
+    let (rows, q_start, bs_d) = (35usize, 11usize, 2usize);
+    let qkv = randn(bs_d * rows * 1536, 721);
+    let oc = nn.alloc(bs_d * (rows - q_start) * 512, "oc");
+    let og = gpu.alloc(bs_d * (rows - q_start) * 512, "og");
+    let qc = nn.upload(&qkv, "qc");
+    let qg = gpu.upload(&qkv, "qg");
+    let mut bc = nn.batch("dc");
+    nn.attn_qkv_dit_suffix(&mut bc, &qc, rows, q_start, bs_d, &oc);
+    bc.finish();
+    let mut bg = gpu.batch("dg");
+    gpu.attn_qkv_dit_suffix(&mut bg, &qg, rows, q_start, bs_d, &og);
+    bg.finish();
+    let d_dit = max_diff(
+        &nn.download(&oc, bs_d * (rows - q_start) * 512).unwrap(),
+        &gpu.download(&og, bs_d * (rows - q_start) * 512).unwrap(),
+    );
+    assert!(d_dit < 5e-4, "cpu vs gpu attn_qkv_dit_suffix diff {d_dit}");
 }
 
 #[test]
 fn conv1d_matches_reference() {
-    let nn = Nn::open(None).unwrap();
+    for (tag, nn) in open_backends() {
     let (cin, cout, ks, t) = (16usize, 8usize, 3usize, 5usize);
     let w = randn(cout * cin * ks, 4);
     let b = randn(cout, 5);
@@ -138,12 +277,13 @@ fn conv1d_matches_reference() {
     println!("conv max diff {d}");
     for i in 0..8 { println!("  got {} want {}", got_unpad[i], want[i]); }
     for i in 0..8 { println!("  got[{}] {} want {}", 8+i, got_unpad[8+i], want[8+i]); }
-    assert!(d < 3e-3, "conv diff {d}");
+    assert!(d < 3e-3, "[{tag}] conv diff {d}");
+    }
 }
 
 #[test]
 fn norms_attn_rope_match_reference() {
-    let nn = Nn::open(None).unwrap();
+    for (tag, nn) in open_backends() {
     // layernorm
     let (rows, dim) = (3usize, 16usize);
     let x = randn(rows * dim, 7);
@@ -261,12 +401,13 @@ fn norms_attn_rope_match_reference() {
     }
     let d3 = max_diff(&got3, &want3);
     println!("attn max diff {d3}");
-    assert!(d3 < 1e-4, "attn diff {d3}");
+    assert!(d3 < 1e-4, "[{tag}] attn diff {d3}");
+    }
 }
 
 #[test]
 fn online_attn_tiles_and_cfg_euler_swiglu() {
-    let nn = Nn::open(None).unwrap();
+    for (tag, nn) in open_backends() {
     // Test HD=64 tiled online-softmax across tile boundaries T=63,64,65,3073 (batched CFG z=2 on 65).
     for &(t, batch_size, causal, key_start, hd) in &[
         (63usize, 1usize, false, 0usize, 64usize),
@@ -433,13 +574,14 @@ fn online_attn_tiles_and_cfg_euler_swiglu() {
             }
         }
     }
-    println!("kv_attn_beam worst={worst_b:.3e}");
-    assert!(worst_b < 2e-3, "kv_attn_beam worst={worst_b}");
+    println!("[{tag}] kv_attn_beam worst={worst_b:.3e}");
+    assert!(worst_b < 2e-3, "[{tag}] kv_attn_beam worst={worst_b}");
+    }
 }
 
 #[test]
 fn reflect_pad_conv_matches_reference() {
-    let nn = Nn::open(None).unwrap();
+    for (tag, nn) in open_backends() {
     let (cin, cout, ks, t) = (8usize, 8usize, 5usize, 10usize);
     let w = randn(cout * cin * ks, 21);
     let b = randn(cout, 22);
@@ -488,12 +630,13 @@ fn reflect_pad_conv_matches_reference() {
     let d = max_diff(&got, &want);
     println!("reflect conv max diff {d}");
     for i in 0..8 { println!("  got {} want {}", got[i], want[i]); }
-    assert!(d < 3e-3, "reflect conv diff {d}");
+    assert!(d < 3e-3, "[{tag}] reflect conv diff {d}");
+    }
 }
 
 #[test]
 fn lin16_rm_matches_reference() {
-    let nn = Nn::open(None).unwrap();
+    for (tag, nn) in open_backends() {
     // Non-multiple-of-4 n (8194) and non-multiple-of-16 k (72, still % 8 == 0).
     for (k, n) in [(72usize, 8194usize), (128usize, 130usize)] {
         let w = randn(n * k, 101 + n as u32);
@@ -538,13 +681,14 @@ fn lin16_rm_matches_reference() {
         let got_rm = nn.download(&yb_rm, m * lin_rm.npad).unwrap();
         let got_kn = nn.download(&yb_kn, m * lin_kn.npad).unwrap();
         let worst = max_diff(&got_rm, &got_kn);
-        assert!(worst < 1e-4, "lin16_rm residual k={k} n={n} worst={worst}");
+        assert!(worst < 1e-4, "[{tag}] lin16_rm residual k={k} n={n} worst={worst}");
+    }
     }
 }
 
 #[test]
 fn kv_pack_qkv_matches_split_and_pack() {
-    let nn = Nn::open(None).unwrap();
+    for (tag, nn) in open_backends() {
     let (rows, dim, row_base) = (5usize, 128usize, 7usize);
     let qkv = randn(rows * 3 * dim, 77);
     let qkv_b = nn.upload(&qkv, "qkv");
@@ -570,14 +714,15 @@ fn kv_pack_qkv_matches_split_and_pack() {
     let vc_a = nn.download(&vc_got, off + len).unwrap();
     let vc_b = nn.download(&vc_ref, off + len).unwrap();
     for i in off..off + len {
-        assert_eq!(kc_a[i].to_bits(), kc_b[i].to_bits(), "k_cache mismatch at {i}");
-        assert_eq!(vc_a[i].to_bits(), vc_b[i].to_bits(), "v_cache mismatch at {i}");
+        assert_eq!(kc_a[i].to_bits(), kc_b[i].to_bits(), "[{tag}] k_cache mismatch at {i}");
+        assert_eq!(vc_a[i].to_bits(), vc_b[i].to_bits(), "[{tag}] v_cache mismatch at {i}");
+    }
     }
 }
 
 #[test]
 fn elementwise_2d_large_dispatch_tail() {
-    let nn = Nn::open(None).unwrap();
+    for (tag, nn) in open_backends() {
     // > 65535 * 256 (16,776,960) elements to exercise 2D grid dispatch (e.g. T=8192 FFN).
     let len = 17_000_000usize;
     let a = nn.alloc(len, "big_a");
@@ -585,8 +730,8 @@ fn elementwise_2d_large_dispatch_tail() {
     let y = nn.alloc(len, "big_y");
     let tail_vals = [1.5f32, -2.25f32, 3.0f32, 0.5f32];
     let tail_off = ((len - 4) * 4) as u64;
-    nn.queue.write_buffer(&a, tail_off, bytemuck::cast_slice(&tail_vals));
-    nn.queue.write_buffer(&b, tail_off, bytemuck::cast_slice(&[2.0f32, 4.0, -1.0, 6.0]));
+    nn.write_buf(&a, tail_off, bytemuck::cast_slice(&tail_vals));
+    nn.write_buf(&b, tail_off, bytemuck::cast_slice(&[2.0f32, 4.0, -1.0, 6.0]));
     let mut batch = nn.batch("big_2d");
     nn.scale(&mut batch, &a, len, 2.0, 1.0, &y);
     nn.axpy(&mut batch, &y, &b, 0.5, len, &a);
@@ -595,13 +740,14 @@ fn elementwise_2d_large_dispatch_tail() {
     let got = nn.download(&y, len).unwrap();
     for i in 0..4 {
         let want = (tail_vals[i] * 2.0 + 1.0) + 0.5 * [2.0f32, 4.0, -1.0, 6.0][i];
-        assert!((got[len - 4 + i] - want).abs() < 1e-5, "tail[{i}] got={} want={want}", got[len - 4 + i]);
+        assert!((got[len - 4 + i] - want).abs() < 1e-5, "[{tag}] tail[{i}] got={} want={want}", got[len - 4 + i]);
+    }
     }
 }
 
 #[test]
 fn lin16_rm_fused_epilogues_match_separate() {
-    let nn = Nn::open(None).unwrap();
+    for (tag, nn) in open_backends() {
     let (k, n) = (128usize, 260usize);
     let w = randn(n * k, 811);
     let b = randn(n, 812);
@@ -681,15 +827,16 @@ fn lin16_rm_fused_epilogues_match_separate() {
                 let idx = r * lin.npad + c;
                 assert!((vo[idx] - ref_v).abs() < 1e-4, "odd store n={n_odd} r={r} c={c}");
                 assert!((vg[idx] - ref_g).abs() < 1e-4, "odd gelu n={n_odd} r={r} c={c}");
-                assert!((va[idx] - (init[idx] + ref_v)).abs() < 1e-4, "odd add n={n_odd} r={r} c={c}");
+                assert!((va[idx] - (init[idx] + ref_v)).abs() < 1e-4, "[{tag}] odd add n={n_odd} r={r} c={c}");
             }
         }
+    }
     }
 }
 
 #[test]
 fn sharded_linears_match_unsharded_and_validate_limits() {
-    let nn = Nn::open(None).unwrap();
+    for (tag, nn) in open_backends() {
     // Unaligned k_total=13 (tests single-shard padded copy path AND multi-shard K-accumulation).
     let (n_k, k_total, m) = (11usize, 13usize, 3usize);
     let wk = randn(n_k * k_total, 901);
@@ -758,13 +905,14 @@ fn sharded_linears_match_unsharded_and_validate_limits() {
         assert!((got_ref[i] - got_sh[i]).abs() < 1e-6, "sharded_rm[{i}]: {} vs {}", got_ref[i], got_sh[i]);
     }
     let got_bf16 = sh_bf16.forward_row(&nn, &xrb, &scratch).unwrap();
-    assert_eq!(got_bf16.len(), n_r);
-    assert!(got_bf16.iter().all(|v| v.is_finite()));
+    assert_eq!(got_bf16.len(), n_r, "[{tag}]");
+    assert!(got_bf16.iter().all(|v| v.is_finite()), "[{tag}]");
+    }
 }
 
 #[test]
 fn kv_attn_beam_boundary_lengths() {
-    let nn = Nn::open(None).unwrap();
+    for (tag, nn) in open_backends() {
     let (heads, hd, beams, prefix_len) = (4usize, 64usize, 3usize, 23usize);
     let dim = heads * hd;
     let max_new = 260usize;
@@ -866,8 +1014,9 @@ fn kv_attn_beam_boundary_lengths() {
             }
             assert!(
                 worst < 1e-4,
-                "kv_attn_beam len={total_len} key_start={key_start} worst={worst:.3e}"
+                "[{tag}] kv_attn_beam len={total_len} key_start={key_start} worst={worst:.3e}"
             );
         }
+    }
     }
 }

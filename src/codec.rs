@@ -8,18 +8,18 @@
 use anyhow::{bail, Result};
 use std::path::Path;
 
-use crate::nn::Nn;
+use crate::nn::{Nn, NnBuf};
 use crate::weights::{self, Weights};
 
 pub struct Codec {
     codebook: Vec<f32>, // [8192, 8]
     out_proj: crate::nn::Lin16,
     embed: crate::nn::Conv16,
-    norm_w: wgpu::Buffer,
-    norm_b: wgpu::Buffer,
+    norm_w: NnBuf,
+    norm_b: NnBuf,
     blocks: Vec<Block>,
-    final_w: wgpu::Buffer,
-    final_b: wgpu::Buffer,
+    final_w: NnBuf,
+    final_b: NnBuf,
     lin: crate::nn::Lin16,
     up: crate::nn::Conv16,
 }
@@ -27,8 +27,8 @@ pub struct Codec {
 struct Block {
     dw_w: Vec<f32>,
     dw_b: Vec<f32>,
-    ln_w: wgpu::Buffer,
-    ln_b: wgpu::Buffer,
+    ln_w: NnBuf,
+    ln_b: NnBuf,
     pw1: crate::nn::Lin16,
     pw2: crate::nn::Lin16,
 }

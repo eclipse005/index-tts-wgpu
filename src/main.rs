@@ -154,7 +154,7 @@ enum Command {
         /// Enable automatic >40-char punctuation chunking.
         #[arg(long, alias = "low_vram")]
         low_vram: bool,
-        /// Keep models resident on GPU during the command (default staged low-VRAM loading).
+        /// Keep models resident in memory/VRAM during the command (default staged low-VRAM/RAM loading).
         #[arg(long)]
         resident: bool,
         /// Use streaming synthesis (`infer_stream`), logging TTFB and chunk progress before writing `--out`.
@@ -326,12 +326,27 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Devices { device } => {
-            let (_instance, adapters) = index_tts_wgpu::gpu::device::enumerate_adapters();
-            let selected = index_tts_wgpu::gpu::device::open_device(device.as_deref())?;
+            use index_tts_wgpu::gpu::device::{enumerate_adapters, is_auto_spec, is_cpu_spec, open_device};
+            let spec = device.as_deref();
+            let cpu_threads = rayon::current_num_threads();
+            let (_instance, adapters) = enumerate_adapters();
+            let (selected_gpu, selected_cpu, auto_fallback) = if is_cpu_spec(spec) {
+                (None, true, false)
+            } else if is_auto_spec(spec) {
+                match open_device(Some("auto")) {
+                    Ok(dev) => (Some(dev), false, false),
+                    Err(err) => {
+                        eprintln!("[device] no usable hardware GPU ({err:#}); auto falls back to pure-Rust CPU backend");
+                        (None, true, true)
+                    }
+                }
+            } else {
+                (Some(open_device(spec)?), false, false)
+            };
             for (i, a) in adapters.iter().enumerate() {
                 let info = a.get_info();
                 let feats = a.features();
-                let mark = if i == selected.report.index { "*" } else { " " };
+                let mark = if selected_gpu.as_ref().is_some_and(|s| s.report.index == i) { "*" } else { " " };
                 let f16 = feats.contains(wgpu::Features::SHADER_F16);
                 let sg = feats.contains(wgpu::Features::SUBGROUP);
                 let arr = feats.contains(
@@ -345,7 +360,15 @@ fn main() -> Result<()> {
                     info.name, info.backend, info.device_type, info.vendor, info.device
                 );
             }
-            println!("selected: {}", selected.report.summary());
+            let cpu_mark = if selected_cpu { "*" } else { " " };
+            println!("{cpu_mark} cpu (pure-Rust rayon, {cpu_threads} threads)");
+            if let Some(sel) = selected_gpu {
+                println!("selected: {}", sel.report.summary());
+            } else if auto_fallback {
+                println!("selected: cpu (pure-Rust, {cpu_threads} threads) [auto fallback]");
+            } else {
+                println!("selected: cpu (pure-Rust, {cpu_threads} threads)");
+            }
         }
         Command::Normalize {
             text,

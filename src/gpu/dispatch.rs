@@ -44,13 +44,15 @@ fn flush_batch(
     }
 }
 
-pub struct Batch<'a> {
+struct GpuBatch<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     primed: &'a Cell<bool>,
     label: &'static str,
     pending: Vec<PendingDispatch>,
 }
+
+pub struct Batch<'a>(Option<GpuBatch<'a>>);
 
 impl<'a> Batch<'a> {
     pub fn new(
@@ -59,13 +61,17 @@ impl<'a> Batch<'a> {
         primed: &'a Cell<bool>,
         label: &'static str,
     ) -> Self {
-        Self {
+        Self(Some(GpuBatch {
             device,
             queue,
             primed,
             label,
             pending: Vec::new(),
-        }
+        }))
+    }
+
+    pub fn cpu() -> Self {
+        Self(None)
     }
 
     pub fn dispatch(
@@ -94,34 +100,22 @@ impl<'a> Batch<'a> {
         dyn_offset: Option<u32>,
         workgroups: (u32, u32, u32),
     ) {
-        self.pending.push(PendingDispatch {
+        let Some(ref mut g) = self.0 else { return };
+        g.pending.push(PendingDispatch {
             pipeline: pipeline.clone(),
             bind_group: bind_group.clone(),
             dyn_offset,
             workgroups,
         });
-        let cap = if self.primed.get() { 256 } else { 8 };
-        if self.pending.len() >= cap {
-            flush_batch(
-                self.device,
-                self.queue,
-                &mut self.pending,
-                self.primed,
-                self.label,
-                None,
-            );
+        let cap = if g.primed.get() { 256 } else { 8 };
+        if g.pending.len() >= cap {
+            flush_batch(g.device, g.queue, &mut g.pending, g.primed, g.label, None);
         }
     }
 
     pub fn finish(&mut self) {
-        flush_batch(
-            self.device,
-            self.queue,
-            &mut self.pending,
-            self.primed,
-            self.label,
-            None,
-        );
+        let Some(ref mut g) = self.0 else { return };
+        flush_batch(g.device, g.queue, &mut g.pending, g.primed, g.label, None);
     }
 
     /// Like [`Self::finish`], but records one `copy_buffer_to_buffer` on the
@@ -135,12 +129,13 @@ impl<'a> Batch<'a> {
         dst_off: u64,
         bytes: u64,
     ) {
+        let Some(ref mut g) = self.0 else { return };
         flush_batch(
-            self.device,
-            self.queue,
-            &mut self.pending,
-            self.primed,
-            self.label,
+            g.device,
+            g.queue,
+            &mut g.pending,
+            g.primed,
+            g.label,
             Some((src, src_off, dst, dst_off, bytes)),
         );
     }

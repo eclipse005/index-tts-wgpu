@@ -22,7 +22,7 @@ fn time_op(nn: &Nn, label: &str, iters: usize, mut f: impl FnMut(&mut index_tts_
     let mut b = nn.batch("warm");
     f(&mut b);
     b.finish();
-    let _ = nn.device.poll(wgpu::PollType::wait_indefinitely());
+    nn.sync();
 
     let t0 = Instant::now();
     let mut b = nn.batch("prof");
@@ -30,7 +30,7 @@ fn time_op(nn: &Nn, label: &str, iters: usize, mut f: impl FnMut(&mut index_tts_
         f(&mut b);
     }
     b.finish();
-    let _ = nn.device.poll(wgpu::PollType::wait_indefinitely());
+    nn.sync();
     let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
     println!("  {label:34} {ms:8.4} ms/call");
     ms
@@ -46,7 +46,7 @@ fn main() -> Result<()> {
     }
     let _ = Paths::discover(None);
     let nn = Nn::open(dev_spec.as_deref())?;
-    println!("Device: {}", nn.report.summary());
+    println!("Device: {}", nn.summary());
 
     // Typical zh_short s2mel dimensions: t = 474, prompt = 210 -> wn_t = 280, bs = 2.
     let (t, prompt_len, bs) = (474usize, 210usize, 2usize);

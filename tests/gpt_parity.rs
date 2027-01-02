@@ -35,7 +35,8 @@ fn report_skip_row0(name: &str, got: &[f32], want: &[f32], row_dim: usize, max_r
 fn gpt_stages_match_golden() -> Result<(), anyhow::Error> {
     let t0 = Instant::now();
     let paths = Paths::discover(None)?;
-    let nn = Nn::open(None)?;
+    let dev = std::env::var("INDEX_TTS_TEST_DEVICE").ok();
+    let nn = Nn::open(dev.as_deref())?;
     let gpt = GptModel::load(&nn, &paths.gpt)?;
     println!("gpt load: {:.2}s ({} layers)", t0.elapsed().as_secs_f32(), gpt.num_layers());
 

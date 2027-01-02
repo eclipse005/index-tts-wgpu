@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use rayon::prelude::*;
 use std::path::Path;
 
-use crate::nn::Nn;
+use crate::nn::{Nn, NnBuf};
 use crate::weights::{self, Weights};
 
 const HIDDEN: usize = 1024;
@@ -23,19 +23,19 @@ const LN_EPS: f32 = 1e-6;
 struct Block {
     dw_w: Vec<f32>,
     dw_b: Vec<f32>,
-    ln_w: wgpu::Buffer,
-    ln_b: wgpu::Buffer,
+    ln_w: NnBuf,
+    ln_b: NnBuf,
     pw1: crate::nn::Lin16,
     pw2: crate::nn::Lin16,
 }
 
 pub struct CodecV2 {
     embed: crate::nn::Conv16,
-    norm_w: wgpu::Buffer,
-    norm_b: wgpu::Buffer,
+    norm_w: NnBuf,
+    norm_b: NnBuf,
     blocks: Vec<Block>,
-    final_w: wgpu::Buffer,
-    final_b: wgpu::Buffer,
+    final_w: NnBuf,
+    final_b: NnBuf,
     enc_lin: crate::nn::Lin16,
     in_proj: crate::nn::Lin16,
     out_proj: crate::nn::Lin16,

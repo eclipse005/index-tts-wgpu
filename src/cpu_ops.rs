@@ -72,6 +72,10 @@ pub fn linear(
     if m == 0 {
         return;
     }
+    if m >= 5 && m.saturating_mul(n).saturating_mul(k) >= 32_768 {
+        crate::cpu_kernels::linear_f32(x, w, bias, y, m, n, k, transposed_w);
+        return;
+    }
     let bias_at = |col: usize| bias.map_or(0.0, |b| b[col]);
 
     if m == 1 {
@@ -293,6 +297,88 @@ pub fn conv1d(x: &[f32], w: &[f32], bias: Option<&[f32]>, y: &mut [f32], p: &Con
     assert_eq!(x.len(), p.cin * p.t_in);
     assert_eq!(w.len(), p.cout * p.cin * p.ks);
     assert_eq!(y.len(), p.cout * p.t_out);
+    let work = p.cout.saturating_mul(p.cin).saturating_mul(p.ks).saturating_mul(p.t_out);
+    if work >= 262_144 && p.t_out >= 16 {
+        let k_col = p.cin * p.ks;
+        // Pre-pack w ([cout, cin, ks]) once into tap-major [n_strips, ks * cin, 8] strips.
+        let n_strips = p.cout.div_ceil(8);
+        let mut packed_w = vec![0.0f32; n_strips * k_col * 8];
+        packed_w
+            .par_chunks_mut(k_col * 8)
+            .enumerate()
+            .for_each(|(cs, strip)| {
+                let c0 = cs * 8;
+                let valid = (p.cout - c0).min(8);
+                for j in 0..valid {
+                    let co = c0 + j;
+                    for ci in 0..p.cin {
+                        let w_row = &w[(co * p.cin + ci) * p.ks..(co * p.cin + ci + 1) * p.ks];
+                        for kk in 0..p.ks {
+                            strip[(kk * p.cin + ci) * 8 + j] = w_row[kk];
+                        }
+                    }
+                }
+            });
+
+        // Transpose x: [cin, t_in] -> xt: [t_in, cin] once for contiguous tap copies.
+        let mut xt = vec![0.0f32; p.t_in * p.cin];
+        xt.par_chunks_mut(64 * p.cin)
+            .enumerate()
+            .for_each(|(bi, block)| {
+                let t0 = bi * 64;
+                let tb = block.len() / p.cin;
+                for ci in 0..p.cin {
+                    let src = &x[ci * p.t_in + t0..ci * p.t_in + t0 + tb];
+                    for ti in 0..tb {
+                        block[ti * p.cin + ci] = src[ti];
+                    }
+                }
+            });
+
+        // Single parallel pass: each worker builds its own <=64-row im2col tile and runs serial GEMM.
+        let mut yt = vec![0.0f32; p.t_out * p.cout];
+        yt.par_chunks_mut(64 * p.cout)
+            .enumerate()
+            .for_each(|(bi, out_block)| {
+                let t0 = bi * 64;
+                let tb = out_block.len() / p.cout;
+                let mut col = vec![0.0f32; tb * k_col];
+                for ti in 0..tb {
+                    let gt = t0 + ti;
+                    let base_s = (gt * p.stride) as isize - p.pad as isize;
+                    let dst_row = &mut col[ti * k_col..(ti + 1) * k_col];
+                    for kk in 0..p.ks {
+                        let s = base_s + (kk * p.dilation) as isize;
+                        let dst = &mut dst_row[kk * p.cin..(kk + 1) * p.cin];
+                        if s >= 0 && s < p.t_in as isize {
+                            let su = s as usize;
+                            dst.copy_from_slice(&xt[su * p.cin..(su + 1) * p.cin]);
+                        } else {
+                            dst.fill(0.0);
+                        }
+                    }
+                }
+                crate::cpu_kernels::gemm_f32_prepacked_serial(
+                    &col,
+                    &packed_w,
+                    bias,
+                    out_block,
+                    tb,
+                    p.cout,
+                    k_col,
+                );
+            });
+
+        // Transpose yt: [t_out, cout] -> y: [cout, t_out] once.
+        y.par_chunks_mut(p.t_out)
+            .enumerate()
+            .for_each(|(co, y_row)| {
+                for (ti, dst) in y_row.iter_mut().enumerate() {
+                    *dst = yt[ti * p.cout + co];
+                }
+            });
+        return;
+    }
     y.par_chunks_mut(p.t_out).enumerate().for_each(|(co, out)| {
         let bias_value = bias.map_or(0.0, |b| b[co]);
         let w_base = co * p.cin * p.ks;
@@ -396,6 +482,54 @@ pub fn conv_transpose1d(
     assert_eq!(x.len(), cin * t_in);
     assert_eq!(w.len(), cin * cout * ks);
     assert_eq!(y.len(), cout * t_out);
+    let work = cin.saturating_mul(cout).saturating_mul(ks).saturating_mul(t_in);
+    if work >= 262_144 && t_in >= 16 {
+        let out_k = cout * ks;
+        y.par_chunks_mut(t_out).enumerate().for_each(|(co, row)| {
+            row.fill(bias.map_or(0.0, |b| b[co]));
+        });
+        let packed_w = crate::cpu_kernels::pack_f32_nr8(w, out_k, cin, true);
+        let mut xt = vec![0.0f32; t_in * cin];
+        xt.par_chunks_mut(cin).enumerate().for_each(|(ti, dst)| {
+            for ci in 0..cin {
+                dst[ci] = x[ci * t_in + ti];
+            }
+        });
+        const TB: usize = 1024;
+        let mut col = vec![0.0f32; TB.min(t_in) * out_k];
+        let mut t0 = 0usize;
+        while t0 < t_in {
+            let tb = (t_in - t0).min(TB);
+            let cbuf = &mut col[..tb * out_k];
+            crate::cpu_kernels::gemm_f32_prepacked_par(
+                &xt[t0 * cin..(t0 + tb) * cin],
+                &packed_w,
+                None,
+                cbuf,
+                tb,
+                out_k,
+                cin,
+            );
+            y.par_chunks_mut(t_out).enumerate().for_each(|(co, row)| {
+                let co_off = co * ks;
+                for ti in 0..tb {
+                    let src = &cbuf[ti * out_k + co_off..ti * out_k + co_off + ks];
+                    let base = (t0 + ti) * stride;
+                    for kk in 0..ks {
+                        let dst = base + kk;
+                        if dst >= pad {
+                            let dst = dst - pad;
+                            if dst < t_out {
+                                row[dst] += src[kk];
+                            }
+                        }
+                    }
+                }
+            });
+            t0 += tb;
+        }
+        return;
+    }
     y.par_chunks_mut(t_out).enumerate().for_each(|(co, out)| {
         let bias_value = bias.map_or(0.0, |b| b[co]);
         for slot in out.iter_mut() {

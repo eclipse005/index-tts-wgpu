@@ -3,7 +3,7 @@
 use anyhow::Result;
 use std::path::Path;
 
-use crate::nn::{Conv16, Lin16, Nn};
+use crate::nn::{Conv16, Lin16, Nn, NnBuf};
 use crate::weights::{self, View, Weights};
 
 const HIDDEN: usize = 512;
@@ -17,8 +17,8 @@ const RMS_EPS: f32 = 1e-5;
 pub struct LengthRegulator {
     proj: Lin16,
     convs: Vec<Conv16>,
-    gn_w: Vec<wgpu::Buffer>,
-    gn_b: Vec<wgpu::Buffer>,
+    gn_w: Vec<NnBuf>,
+    gn_b: Vec<NnBuf>,
     out_conv: Conv16,
 }
 
@@ -29,9 +29,9 @@ struct Block {
     w3: Lin16,
     w2: Lin16,
     attn_proj: Lin16,
-    attn_w: wgpu::Buffer,
+    attn_w: NnBuf,
     ffn_proj: Lin16,
-    ffn_w: wgpu::Buffer,
+    ffn_w: NnBuf,
     skip_a: Lin16, // 512 -> 512 (x part)
     skip_b: Lin16, // 512 -> 512 (skip part)
 }
@@ -51,7 +51,7 @@ pub struct S2Mel {
     t2: [Lin16; 2],
     blocks: Vec<Block>,
     norm_proj: Lin16,
-    norm_w: wgpu::Buffer,
+    norm_w: NnBuf,
     skip_a: Lin16,
     skip_b: Lin16,
     conv1: Lin16,
@@ -61,8 +61,8 @@ pub struct S2Mel {
     final_ada: Lin16,
     conv2: Lin16,
     gpt_layer: Option<[Lin16; 3]>,
-    ones512: wgpu::Buffer,
-    zeros512: wgpu::Buffer,
+    ones512: NnBuf,
+    zeros512: NnBuf,
 }
 
 fn lin(w: &Weights, prefix: &str, bias: bool) -> Result<(Vec<f32>, Vec<f32>, usize, usize)> {
@@ -127,7 +127,7 @@ impl LengthRegulator {
     }
 
     /// x `[t_in, 1024]` -> `[t_out, 512]` on the GPU.
-    pub fn forward(&self, nn: &Nn, x: &wgpu::Buffer, t_in: usize, t_out: usize) -> Result<wgpu::Buffer> {
+    pub fn forward(&self, nn: &Nn, x: &NnBuf, t_in: usize, t_out: usize) -> Result<NnBuf> {
         let proj = nn.alloc(t_in * self.proj.npad, "lr.proj");
         let up = nn.alloc(t_out * 512, "lr.up");
         let a = nn.alloc(t_out * 512, "lr.a");
@@ -345,7 +345,7 @@ impl S2Mel {
     }
 
     #[allow(dead_code)]
-    fn mlp_t(&self, nn: &Nn, t: f32, which: usize) -> (wgpu::Buffer, wgpu::Buffer) {
+    fn mlp_t(&self, nn: &Nn, t: f32, which: usize) -> (NnBuf, NnBuf) {
         let f = nn.upload(&Self::timestep_freqs(t), "t.freq");
         let h = nn.alloc(512, "t.h");
         let tmp = nn.alloc(512, "t.tmp");
@@ -363,18 +363,18 @@ impl S2Mel {
     fn estimator(
         &self,
         nn: &Nn,
-        x: &wgpu::Buffer,
-        prompt_x: &wgpu::Buffer,
-        cond_proj: &wgpu::Buffer,
-        style_row: &wgpu::Buffer,
-        mods: &[wgpu::Buffer],
-        t2g: &wgpu::Buffer,
-        wb_final: &wgpu::Buffer,
+        x: &NnBuf,
+        prompt_x: &NnBuf,
+        cond_proj: &NnBuf,
+        style_row: &NnBuf,
+        mods: &[NnBuf],
+        t2g: &NnBuf,
+        wb_final: &NnBuf,
         t: usize,
-    ) -> Result<wgpu::Buffer> {
+    ) -> Result<NnBuf> {
         let mut batch = nn.batch("dit");
-        let mut pool: Vec<wgpu::Buffer> = Vec::new();
-        let mut alloc = |n: usize, label: &str| -> wgpu::Buffer {
+        let mut pool: Vec<NnBuf> = Vec::new();
+        let mut alloc = |n: usize, label: &str| -> NnBuf {
             let b = nn.alloc(n, label);
             pool.push(b.clone());
             b
@@ -386,7 +386,7 @@ impl S2Mel {
         nn.linear(&mut batch, cond_proj, t, &self.merge[2], &cur, true);
         nn.linear(&mut batch, style_row, t, &self.merge[3], &cur, true);
 
-        let mut skips: Vec<wgpu::Buffer> = Vec::new();
+        let mut skips: Vec<NnBuf> = Vec::new();
         let qkv = alloc(t * 1536, "dit.qkv");
         let q = alloc(t * 512, "dit.q");
         let k = alloc(t * 512, "dit.k");
@@ -510,7 +510,7 @@ impl S2Mel {
         let ada_out = nn.alloc(1024, "dbg.ada");
         let wb_final = nn.alloc(1024, "dbg.wb");
         let t2g = nn.alloc(8192, "dbg.t2g");
-        let mods: Vec<wgpu::Buffer> = (0..27).map(|i| nn.alloc(1024, &format!("dbg.mod{i}"))).collect();
+        let mods: Vec<NnBuf> = (0..27).map(|i| nn.alloc(1024, &format!("dbg.mod{i}"))).collect();
         let mut batch = nn.batch("dbg0");
         nn.linear(&mut batch, &mu_buf, t, &self.cond_proj, &cond_proj, false);
         // t=0 timestep embedding
@@ -542,7 +542,7 @@ impl S2Mel {
             wb[c] = 1.0 + ada[512 + c];
             wb[512 + c] = ada[c];
         }
-        nn.queue.write_buffer(&wb_final, 0, bytemuck::cast_slice(&wb));
+        nn.write_buf(&wb_final, 0, bytemuck::cast_slice(&wb));
 
         let alloc = |n: usize, l: &str| nn.alloc(n, l);
         let mut cur = alloc(t * 512, "m");
@@ -553,7 +553,7 @@ impl S2Mel {
         nn.linear(&mut batch, &style_row, t, &self.merge[3], &cur, true);
         batch.finish();
         out.push(("merge".into(), nn.download(&cur, t * 512)?));
-        let mut skips: Vec<wgpu::Buffer> = Vec::new();
+        let mut skips: Vec<NnBuf> = Vec::new();
         let qkv = alloc(t * 1536, "qkv");
         let q = alloc(t * 512, "q");
         let k = alloc(t * 512, "k");
@@ -743,7 +743,7 @@ impl S2Mel {
         // Hoist ALL per-step and per-layer scratch buffers out of the Euler loop.
         // Precompute timestep embeddings and all modulation rows for every Euler step
         // in a single batched pass (turns 33*steps M=1 GEMVs into 33 M=steps GEMMs).
-        let mods: Vec<wgpu::Buffer> = (0..27).map(|i| nn.alloc(steps * 1024, &format!("mod{i}"))).collect();
+        let mods: Vec<NnBuf> = (0..27).map(|i| nn.alloc(steps * 1024, &format!("mod{i}"))).collect();
         let mut t_freqs_all = vec![0.0f32; steps * 256];
         for s in 0..steps {
             let tt = s as f32 / steps as f32;
@@ -785,7 +785,7 @@ impl S2Mel {
         let tmp512 = nn.alloc(t2 * 512, "dit.tmp512");
         let w1 = nn.alloc(t2 * FF, "dit.w1");
         let w3 = nn.alloc(t2 * FF, "dit.w3");
-        let skips: Vec<wgpu::Buffer> = (0..6).map(|i| nn.alloc(t2 * 512, &format!("dit.sk{i}"))).collect();
+        let skips: Vec<NnBuf> = (0..6).map(|i| nn.alloc(t2 * 512, &format!("dit.sk{i}"))).collect();
 
         // Precompute RoPE [t, 32, 2] cos/sin table once for all 25 Euler steps x 13 layers.
         let mut rope_freqs = vec![0.0f32; t * 64];

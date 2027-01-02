@@ -17,18 +17,22 @@ use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
 
 use crate::audio;
+use crate::bigvgan::BigVgan;
 use crate::bigvgan_gpu::BigVganGpu;
 use crate::codec::Codec;
 use crate::codec_v2::CodecV2;
 use crate::config::{AudioCfg, ModelCfg, ModelVersion, Paths};
 use crate::gpt::{remove_long_silence, truncate_codes, GptModel, GptSampling};
+use crate::gpu::device::{is_auto_spec, is_cpu_spec, open_device, DeviceState};
 use crate::nn::Nn;
 use crate::qwen_emo::QwenEmotion;
 use crate::s2mel::S2Mel;
+use crate::spk::CAMPPlus;
 use crate::spk_gpu::SpkGpu;
 use crate::spm::SpmTokenizer;
 use crate::tiktoken::{lang_to_token, Tiktoken};
 use crate::tn::{GlossaryEntry, TextNormalizer};
+use crate::w2v::W2vCpu;
 use crate::w2v_gpu::W2vGpu;
 use crate::weights::Weights;
 
@@ -259,15 +263,117 @@ enum TokenizerModel {
     V2(SpmTokenizer),
 }
 
+enum EngineTarget {
+    Gpu(DeviceState),
+    Cpu,
+}
+
+impl EngineTarget {
+    fn resolve(spec: Option<&str>) -> Result<Self> {
+        if is_cpu_spec(spec) {
+            return Ok(Self::Cpu);
+        }
+        if is_auto_spec(spec) {
+            return match open_device(Some("auto")) {
+                Ok(dev) => Ok(Self::Gpu(dev)),
+                Err(err) => {
+                    eprintln!(
+                        "[device] no usable hardware GPU ({err:#}); falling back to pure-Rust CPU backend"
+                    );
+                    Ok(Self::Cpu)
+                }
+            };
+        }
+        Ok(Self::Gpu(open_device(spec)?))
+    }
+
+    fn open_nn(&self) -> Nn {
+        match self {
+            EngineTarget::Gpu(dev) => Nn::open_on(dev),
+            EngineTarget::Cpu => Nn::open_cpu(),
+        }
+    }
+}
+
+enum W2vBackend {
+    Gpu(W2vGpu),
+    Cpu(W2vCpu),
+}
+
+impl W2vBackend {
+    fn load(target: &EngineTarget, weights: &Path, stats: &Path) -> Result<Self> {
+        match target {
+            EngineTarget::Gpu(dev) => Ok(Self::Gpu(W2vGpu::load_on(dev, weights, stats)?)),
+            EngineTarget::Cpu => Ok(Self::Cpu(W2vCpu::load(weights, stats)?)),
+        }
+    }
+
+    fn forward_with_mask(&self, features: &[f32], rows: usize, mask: &[u32]) -> Result<Vec<f32>> {
+        match self {
+            W2vBackend::Gpu(g) => g.forward_with_mask(features, rows, mask),
+            W2vBackend::Cpu(c) => c.forward_with_mask(features, rows, mask),
+        }
+    }
+}
+
+enum SpkBackend {
+    Gpu(SpkGpu),
+    Cpu(CAMPPlus),
+}
+
+impl SpkBackend {
+    fn load(target: &EngineTarget, model_path: &Path) -> Result<Self> {
+        match target {
+            EngineTarget::Gpu(dev) => Ok(Self::Gpu(SpkGpu::load_on(dev, model_path)?)),
+            EngineTarget::Cpu => Ok(Self::Cpu(CAMPPlus::load(model_path)?)),
+        }
+    }
+
+    fn forward(&self, fbank: &[f32], frames: usize) -> Result<Vec<f32>> {
+        match self {
+            SpkBackend::Gpu(g) => g.forward(fbank, frames),
+            SpkBackend::Cpu(c) => c.forward(fbank, frames),
+        }
+    }
+}
+
+enum BigVganBackend {
+    Gpu(BigVganGpu),
+    Cpu(BigVgan),
+}
+
+impl BigVganBackend {
+    fn load(target: &EngineTarget, paths: &Paths) -> Result<Self> {
+        match target {
+            EngineTarget::Gpu(dev) => Ok(Self::Gpu(BigVganGpu::load_on(
+                dev,
+                &paths.bigvgan_weights,
+                paths.bigvgan_cfg()?,
+            )?)),
+            EngineTarget::Cpu => Ok(Self::Cpu(BigVgan::load(
+                &paths.bigvgan_weights,
+                paths.bigvgan_cfg()?,
+            )?)),
+        }
+    }
+
+    fn forward(&self, mel: &[f32], frames: usize) -> Result<Vec<f32>> {
+        match self {
+            BigVganBackend::Gpu(g) => g.forward(mel, frames),
+            BigVganBackend::Cpu(c) => c.forward(mel, frames),
+        }
+    }
+}
+
 struct ResidentModels {
     nn: Nn,
     gpt: GptModel,
     codec: CodecModel,
     s2mel: S2Mel,
-    bigvgan: BigVganGpu,
+    bigvgan: BigVganBackend,
     qwen_emo: Option<QwenEmotion>,
-    w2v: Option<W2vGpu>,
-    spk: Option<SpkGpu>,
+    w2v: Option<W2vBackend>,
+    spk: Option<SpkBackend>,
 }
 
 /// Reusable IndexTTS-2.0 / 2.5 inference engine mirroring `indextts/infer_v2*.py::IndexTTS2`.
@@ -276,6 +382,7 @@ pub struct IndexTtsEngine {
     model_cfg: ModelCfg,
     audio_cfg: AudioCfg,
     opts: EngineOptions,
+    target: EngineTarget,
     tok: TokenizerModel,
     tn: TextNormalizer,
     spk_matrix: Vec<f32>,
@@ -306,16 +413,13 @@ impl IndexTtsEngine {
         let spk_matrix = load_matrix(&paths.spk_matrix, &model_cfg.emo_num, 192)?;
         let emo_matrix = load_matrix(&paths.emo_matrix, &model_cfg.emo_num, 1280)?;
 
+        let target = EngineTarget::resolve(opts.device.as_deref())?;
         let resident = if opts.resident {
-            let nn = Nn::open(opts.device.as_deref())?;
+            let nn = target.open_nn();
             let gpt = GptModel::load(&nn, &paths.gpt)?;
             let codec = CodecModel::load(&nn, &paths)?;
             let s2mel = S2Mel::load(&nn, &paths.s2mel)?;
-            let bigvgan = BigVganGpu::load_on(
-                &nn.device_state(),
-                &paths.bigvgan_weights,
-                paths.bigvgan_cfg()?,
-            )?;
+            let bigvgan = BigVganBackend::load(&target, &paths)?;
             let qwen_emo = if opts.use_qwen_emo {
                 let qdir = paths
                     .qwen_dir
@@ -344,6 +448,7 @@ impl IndexTtsEngine {
             model_cfg,
             audio_cfg,
             opts,
+            target,
             tok,
             tn,
             spk_matrix,
@@ -462,10 +567,9 @@ impl IndexTtsEngine {
             let keep_encoders = self.resident.is_some() && !self.opts.low_vram;
             let (spk_out, emo_out) = if keep_encoders {
                 let res = self.resident.as_mut().unwrap();
-                let dev = res.nn.device_state();
                 if res.w2v.is_none() {
-                    res.w2v = Some(W2vGpu::load_on(
-                        &dev,
+                    res.w2v = Some(W2vBackend::load(
+                        &self.target,
                         &self.paths.w2v_weights,
                         &self.paths.w2v_stats,
                     )?);
@@ -473,7 +577,7 @@ impl IndexTtsEngine {
                 let spk_out = if let Some((ref_mel_tm, ref_mel_frames, wf, wm, wr, fbank, fbank_frames)) = spk_inputs {
                     let w2v_emb = res.w2v.as_ref().unwrap().forward_with_mask(&wf, wr, &wm)?;
                     if res.spk.is_none() {
-                        res.spk = Some(SpkGpu::load_on(&dev, &self.paths.campplus)?);
+                        res.spk = Some(SpkBackend::load(&self.target, &self.paths.campplus)?);
                     }
                     let style = res.spk.as_ref().unwrap().forward(&fbank, fbank_frames)?;
                     Some((w2v_emb, wr, style, ref_mel_tm, ref_mel_frames))
@@ -488,14 +592,10 @@ impl IndexTtsEngine {
                 };
                 (spk_out, emo_out)
             } else {
-                let dev = match &self.resident {
-                    Some(res) => res.nn.device_state(),
-                    None => crate::gpu::device::open_device(self.opts.device.as_deref())?,
-                };
-                let w2v = W2vGpu::load_on(&dev, &self.paths.w2v_weights, &self.paths.w2v_stats)?;
+                let w2v = W2vBackend::load(&self.target, &self.paths.w2v_weights, &self.paths.w2v_stats)?;
                 let spk_out = if let Some((ref_mel_tm, ref_mel_frames, wf, wm, wr, fbank, fbank_frames)) = spk_inputs {
                     let w2v_emb = w2v.forward_with_mask(&wf, wr, &wm)?;
-                    let spk = SpkGpu::load_on(&dev, &self.paths.campplus)?;
+                    let spk = SpkBackend::load(&self.target, &self.paths.campplus)?;
                     let style = spk.forward(&fbank, fbank_frames)?;
                     Some((w2v_emb, wr, style, ref_mel_tm, ref_mel_frames))
                 } else {
@@ -828,7 +928,7 @@ impl IndexTtsEngine {
                     .unwrap()
                     .infer_vector_with_limit(&res.nn, qtext, self.opts.qwen_max_new_tokens)?
             } else {
-                let nn = Nn::open(self.opts.device.as_deref())?;
+                let nn = self.target.open_nn();
                 let qe = QwenEmotion::load(&nn, qdir)?;
                 qe.infer_vector_with_limit(&nn, qtext, self.opts.qwen_max_new_tokens)?
             };
@@ -1046,13 +1146,11 @@ impl IndexTtsEngine {
                 }
             }
         } else {
-            // Staged low-VRAM mode.
+            // Staged low-VRAM / low-RAM mode.
             let (emo_seed, seg_seeds) = self.make_seg_seeds(params.sampling.seed, chunk_idx, seg_tokens.len());
-            let dev_owned = self.opts.device.clone();
-            let dev = dev_owned.as_deref();
             let t_g = Instant::now();
             let (spk_lat, spk_emovec, emo_emovec, seg_codes, seg_latents) = {
-                let nn = Nn::open(dev)?;
+                let nn = self.target.open_nn();
                 let gpt = GptModel::load(&nn, &self.paths.gpt)?;
                 let spk_lat = match spk_lat_cached.take() {
                     Some(v) => v,
@@ -1122,7 +1220,7 @@ impl IndexTtsEngine {
             let t_s = Instant::now();
             let mut vc_targets: Vec<(Vec<f32>, usize)> = Vec::with_capacity(seg_codes.len());
             {
-                let nn = Nn::open(dev)?;
+                let nn = self.target.open_nn();
                 let codec = CodecModel::load(&nn, &self.paths)?;
                 let s2mel = S2Mel::load(&nn, &self.paths.s2mel)?;
                 let prompt_cond = match prompt_cond_cached {
@@ -1182,7 +1280,7 @@ impl IndexTtsEngine {
             stats.s2mel_s = t_s.elapsed().as_secs_f32();
 
             let t_b = Instant::now();
-            let bv = BigVganGpu::load(&self.paths.bigvgan_weights, self.paths.bigvgan_cfg()?, dev)?;
+            let bv = BigVganBackend::load(&self.target, &self.paths)?;
             for (i, (vc_cm, frames)) in vc_targets.iter().enumerate() {
                 let wav = bv.forward(vc_cm, *frames)?;
                 if save_stream_path.is_some() {
